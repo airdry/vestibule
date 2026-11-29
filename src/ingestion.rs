@@ -10,7 +10,7 @@ use crate::codec::{ItemCategory, Payload};
 use crate::config::{RateLimitSettings, SharedSettings};
 use crate::metrics::{Metrics, normalize_environment};
 use crate::rate_limit::{self, CheckItem, Decision, RateLimiter};
-use crate::wal::{Wal, WalError};
+use crate::wal::{Wal, WalError, lock_wal};
 
 /// Decides whether `path` is an `Ingestion Route`.
 ///
@@ -129,12 +129,6 @@ fn sentry_key_from_query(query: &str) -> Option<&str> {
         let (name, value) = parameter.split_once('=')?;
         name.eq_ignore_ascii_case("sentry_key").then_some(value)
     })
-}
-
-/// Locks the `Ingestion Queue`, tolerating lock poisoning: the queue state
-/// itself is always valid, so we prefer continuing over failing the request.
-pub fn lock_wal(wal: &Mutex<Wal>) -> std::sync::MutexGuard<'_, Wal> {
-    wal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The outcome of handling an `Ingestion Route` request.

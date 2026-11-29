@@ -8,7 +8,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::clock::Clock;
@@ -131,6 +131,12 @@ impl SegmentWriter for File {
     fn set_len(&mut self, len: u64) -> std::io::Result<()> {
         File::set_len(self, len)
     }
+}
+
+/// Locks the `Ingestion Queue`, tolerating lock poisoning: the queue state
+/// itself is always valid, so we prefer continuing over failing the request.
+pub fn lock_wal(wal: &Mutex<Wal>) -> std::sync::MutexGuard<'_, Wal> {
+    wal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The durable `Ingestion Queue` stored in `queue.dir`.

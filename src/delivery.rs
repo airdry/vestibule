@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 use crate::codec::{Envelope, Payload};
 use crate::config::{SharedSettings, UpstreamTarget};
 use crate::health::UpstreamHealthTracker;
-use crate::ingestion::{ForwardedMetadata, lock_wal};
+use crate::ingestion::ForwardedMetadata;
+use crate::wal::lock_wal;
 use crate::metrics::{Metrics, status_class};
 use crate::wal::{PendingRecord, Position, Wal};
 

@@ -25,7 +25,7 @@ use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
 use crate::config::SharedSettings;
-use crate::ingestion::lock_wal;
+use crate::wal::lock_wal;
 use crate::wal::Wal;
 
 /// Whether the process is draining, plus how many `Ingestion Route`

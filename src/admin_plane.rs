@@ -16,7 +16,7 @@ use pingora::proxy::{ProxyHttp, Session};
 
 use crate::config::Config;
 use crate::health::UpstreamHealthTracker;
-use crate::ingestion::lock_wal;
+use crate::wal::lock_wal;
 use crate::metrics::{Metrics, ScrapeSample, render_scrape_samples};
 use crate::reload::{ReloadManager, ReloadOutcome};
 use crate::shutdown::ShutdownFlag;
