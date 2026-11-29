@@ -28,6 +28,10 @@ use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
 use crate::shutdown::{ShutdownFlag, WalFlusher};
 use crate::wal::{SystemClock, Wal};
 
+/// Headroom above the whole drain (quiesce wait plus final sync) added to
+/// `shutdown_timeout` when sizing Pingora's grace period.
+const GRACE_PERIOD_MARGIN: Duration = Duration::from_secs(60);
+
 /// Errors while assembling or starting the server.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -53,7 +57,15 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     let mut server = Server::new_with_opt_and_conf(
         None,
         ServerConf {
-            grace_period_seconds: Some(0),
+            // Pingora's grace period is an uninterruptible sleep that keeps
+            // the runtimes alive; it must outlast the whole drain (the
+            // `shutdown_timeout` quiesce wait plus the final sync) so the
+            // runtimes are never torn down underneath in-flight appends.
+            // The `WalFlusher` exits the process itself once the sync is
+            // done, so the margin never delays a quiesced exit.
+            grace_period_seconds: Some(
+                config.server.shutdown_timeout.as_secs() + GRACE_PERIOD_MARGIN.as_secs(),
+            ),
             graceful_shutdown_timeout_seconds: Some(config.server.shutdown_timeout.as_secs()),
             ..ServerConf::default()
         },
@@ -96,6 +108,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
             ingestion,
             Arc::clone(&metrics),
             Arc::clone(&shared),
+            shutdown_flag.clone(),
         ),
         "Data Plane",
     );
@@ -151,11 +164,15 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     ));
     server.add_service(background_service(
         "Readiness Drainer",
-        crate::shutdown::ReadinessDrainer::new(shutdown_flag),
+        crate::shutdown::ReadinessDrainer::new(shutdown_flag.clone()),
     ));
     server.add_service(background_service(
         "WAL Flusher",
-        WalFlusher::new(Arc::clone(&wal)),
+        WalFlusher::new(
+            Arc::clone(&wal),
+            shutdown_flag,
+            config.server.shutdown_timeout,
+        ),
     ));
 
     server.add_service(data_plane);

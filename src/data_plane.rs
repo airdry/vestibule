@@ -14,6 +14,7 @@ use crate::ingestion::{
     self, ForwardedMetadata, IngestionOutcome, IngestionPipeline, RateLimitDecision,
 };
 use crate::metrics::{Metrics, OTHER_ENVIRONMENT, normalize_environment, status_class};
+use crate::shutdown::ShutdownFlag;
 
 /// Pingora proxy that forwards `Pass-Through Traffic` to the configured
 /// `Upstream` and intercepts `Ingestion Route` requests into the local
@@ -29,6 +30,9 @@ pub struct DataPlaneProxy {
     ingestion: IngestionPipeline,
     metrics: Arc<Metrics>,
     settings: SharedSettings,
+    /// Counts in-flight `Ingestion Route` requests so the shutdown
+    /// flusher waits for them before the final `Ingestion Queue` sync.
+    shutdown: ShutdownFlag,
 }
 
 impl DataPlaneProxy {
@@ -37,12 +41,14 @@ impl DataPlaneProxy {
         ingestion: IngestionPipeline,
         metrics: Arc<Metrics>,
         settings: SharedSettings,
+        shutdown: ShutdownFlag,
     ) -> Self {
         Self {
             upstream,
             ingestion,
             metrics,
             settings,
+            shutdown,
         }
     }
 }
@@ -123,6 +129,9 @@ impl ProxyHttp for DataPlaneProxy {
             return Ok(false);
         }
 
+        // Held until the request has finished appending, so the shutdown
+        // flusher waits for it (or the deadline) before the final sync.
+        let _in_flight = self.shutdown.track_ingestion();
         let (outcome, environment) = self.ingest(session).await?;
         ctx.ingest = Some(IngestLabels {
             environment,
