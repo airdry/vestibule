@@ -446,7 +446,7 @@ pub fn project_id(path: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::config::{Config, RateLimitSettings, Rule, ScopeRules};
-    use crate::wal::Clock;
+    use crate::clock::Clock;
     use std::collections::HashMap;
     use std::time::Duration;
 

@@ -26,7 +26,8 @@ use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
 use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
 use crate::shutdown::{ShutdownFlag, WalFlusher};
-use crate::wal::{SystemClock, Wal};
+use crate::clock::SystemClock;
+use crate::wal::Wal;
 
 /// Pingora's grace period: an uninterruptible sleep that keeps the
 /// runtimes alive after the shutdown broadcast. It must outlast the whole

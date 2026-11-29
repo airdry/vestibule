@@ -320,7 +320,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::config::{QueueSettings, shared_settings};
-    use crate::wal::SystemClock;
+    use crate::clock::SystemClock;
 
     /// A `StatusReport` wired to a WAL whose queue directory has been
     /// removed, so `utilization()` fails with a typed `WalError`. The

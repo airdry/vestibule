@@ -9,7 +9,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use crate::clock::Clock;
 
 use crate::config::{FsyncMode, QueueSettings};
 
@@ -20,25 +22,6 @@ const SEGMENT_SUFFIX: &str = ".log";
 const CHECKPOINT_FILE: &str = "checkpoint";
 /// Temp file used for atomic checkpoint replacement.
 const CHECKPOINT_TMP_FILE: &str = "checkpoint.tmp";
-
-/// A source of wall-clock time, injectable for deterministic TTL tests.
-pub trait Clock: Send + Sync {
-    /// Current time as milliseconds since the Unix epoch.
-    fn now_unix_ms(&self) -> u64;
-}
-
-/// The system wall clock.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_unix_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0)
-    }
-}
 
 /// A record appended to the `Ingestion Queue`.
 #[derive(Debug, Clone, PartialEq, Eq)]

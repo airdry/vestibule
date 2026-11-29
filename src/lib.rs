@@ -6,6 +6,7 @@
 
 pub mod admin_plane;
 pub mod app;
+pub mod clock;
 pub mod codec;
 pub mod config;
 pub mod data_plane;
