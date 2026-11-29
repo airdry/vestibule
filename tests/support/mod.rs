@@ -628,14 +628,16 @@ pub fn scrape_metrics_at(admin_url: &str) -> Vec<MetricSample> {
 
 /// The `queue_items` gauge: records pending beyond the checkpoint.
 pub fn queue_items_at(admin_url: &str) -> Option<f64> {
-    metric_value(&scrape_metrics_at(admin_url), "queue_items", &[])
+    metric_value(&scrape_metrics_at(admin_url), "vestibule_queue_items", &[])
 }
 
 /// Blocks until the Admin Plane reports the wanted `Upstream Health` on the
 /// `upstream_healthy` gauge.
 pub fn wait_until_health(app: &TestApp, healthy: bool) {
     let wanted = if healthy { 1.0 } else { 0.0 };
-    wait_until(|| metric_value(&scrape_metrics(app), "upstream_healthy", &[]) == Some(wanted));
+    wait_until(|| {
+        metric_value(&scrape_metrics(app), "vestibule_upstream_healthy", &[]) == Some(wanted)
+    });
 }
 
 /// Minimal YAML configuration for the given Upstream URL and ports.

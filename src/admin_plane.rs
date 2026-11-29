@@ -97,14 +97,14 @@ impl StatusReport {
         let reload = self.reload.state();
         let mut samples = vec![
             ScrapeSample {
-                name: "upstream_healthy",
+                name: "vestibule_upstream_healthy",
                 help: "1 while Upstream Health is Healthy, 0 while Unhealthy.",
                 kind: "gauge",
                 labels: vec![],
                 value: i32::from(self.health.is_healthy()) as f64,
             },
             ScrapeSample {
-                name: "config_reload_success",
+                name: "vestibule_config_reload_success",
                 help: "1 while the last configuration reload succeeded.",
                 kind: "gauge",
                 labels: vec![],
@@ -115,28 +115,28 @@ impl StatusReport {
         if let Ok(utilization) = wal.utilization() {
             samples.extend([
                 ScrapeSample {
-                    name: "queue_bytes",
+                    name: "vestibule_queue_bytes",
                     help: "On-disk bytes of Ingestion Queue records pending beyond the checkpoint.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.pending_bytes as f64,
                 },
                 ScrapeSample {
-                    name: "queue_segments",
+                    name: "vestibule_queue_segments",
                     help: "Number of Ingestion Queue segment files on disk.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.segments as f64,
                 },
                 ScrapeSample {
-                    name: "queue_items",
+                    name: "vestibule_queue_items",
                     help: "Number of Ingestion Queue records pending beyond the checkpoint.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.pending_items as f64,
                 },
                 ScrapeSample {
-                    name: "queue_oldest_age_seconds",
+                    name: "vestibule_queue_oldest_age_seconds",
                     help: "Age of the oldest pending Ingestion Queue record; 0 when drained.",
                     kind: "gauge",
                     labels: vec![],
@@ -151,18 +151,25 @@ impl StatusReport {
         drop(wal);
         samples.extend([
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Ingestion Queue records dropped, by reason.",
                 kind: "counter",
-                labels: vec![("reason", "expired".to_string())],
+                labels: vec![("reason", "ttl".to_string())],
                 value: drops.expired as f64,
             },
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Ingestion Queue records dropped, by reason.",
                 kind: "counter",
                 labels: vec![("reason", "overflow".to_string())],
                 value: drops.evicted as f64,
+            },
+            ScrapeSample {
+                name: "vestibule_queue_dropped_total",
+                help: "Ingestion Queue records dropped, by reason.",
+                kind: "counter",
+                labels: vec![("reason", "upstream_4xx".to_string())],
+                value: drops.upstream_4xx as f64,
             },
         ]);
         text.push_str(&render_scrape_samples(&samples));

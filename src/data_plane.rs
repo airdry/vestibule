@@ -13,7 +13,7 @@ use crate::decompression::{DecompressError, DecompressedBody, decompress};
 use crate::ingestion::{
     self, ForwardedMetadata, IngestionOutcome, IngestionPipeline, RateLimitDecision,
 };
-use crate::metrics::{Metrics, OTHER_ENVIRONMENT, normalize_environment};
+use crate::metrics::{Metrics, OTHER_ENVIRONMENT, normalize_environment, status_class};
 
 /// Pingora proxy that forwards `Pass-Through Traffic` to the configured
 /// `Upstream` and intercepts `Ingestion Route` requests into the local
@@ -68,14 +68,14 @@ impl RouteKind {
 /// Ingestion labels resolved while handling an `Ingestion Route` request.
 struct IngestLabels {
     environment: String,
-    outcome: &'static str,
+    status_class: &'static str,
 }
 
 /// Per-request metric context carried from `request_filter` to the
 /// `logging` phase, where the port-level RED pair is recorded.
 pub struct DataPlaneCtx {
     start: Option<Instant>,
-    route_kind: RouteKind,
+    route_type: RouteKind,
     project_id: String,
     ingest: Option<IngestLabels>,
     recorded: bool,
@@ -85,7 +85,7 @@ impl Default for DataPlaneCtx {
     fn default() -> Self {
         Self {
             start: None,
-            route_kind: RouteKind::PassThrough,
+            route_type: RouteKind::PassThrough,
             project_id: String::new(),
             ingest: None,
             recorded: false,
@@ -106,18 +106,18 @@ impl ProxyHttp for DataPlaneProxy {
         // proxy filter.
         ctx.start = Some(Instant::now());
         let path = session.req_header().uri.path();
-        ctx.route_kind = if ingestion::is_ingestion_route(path) {
+        ctx.route_type = if ingestion::is_ingestion_route(path) {
             RouteKind::Ingest
         } else {
             RouteKind::PassThrough
         };
-        ctx.project_id = match ctx.route_kind {
+        ctx.project_id = match ctx.route_type {
             RouteKind::Ingest => ingestion::project_id(path)
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
             RouteKind::PassThrough => String::new(),
         };
-        if ctx.route_kind == RouteKind::PassThrough {
+        if ctx.route_type == RouteKind::PassThrough {
             // Metrics are recorded in `logging`, once the response status
             // is known.
             return Ok(false);
@@ -126,7 +126,7 @@ impl ProxyHttp for DataPlaneProxy {
         let (outcome, environment) = self.ingest(session).await?;
         ctx.ingest = Some(IngestLabels {
             environment,
-            outcome: outcome_label(&outcome),
+            status_class: status_class_label(&outcome),
         });
         match outcome {
             IngestionOutcome::Accepted {
@@ -188,47 +188,47 @@ impl ProxyHttp for DataPlaneProxy {
         }
         ctx.recorded = true;
 
-        let route_kind = ctx.route_kind;
+        let route_type = ctx.route_type;
         let project_id = ctx.project_id.clone();
-        let (environment, outcome) = match ctx.ingest.take() {
-            Some(labels) => (labels.environment, labels.outcome),
-            None => match route_kind {
+        let (environment, status_class) = match ctx.ingest.take() {
+            Some(labels) => (labels.environment, labels.status_class),
+            None => match route_type {
                 // The ingestion handler failed before resolving an outcome.
-                RouteKind::Ingest => (OTHER_ENVIRONMENT.to_string(), "error"),
+                RouteKind::Ingest => (OTHER_ENVIRONMENT.to_string(), "5xx"),
                 RouteKind::PassThrough => (
                     OTHER_ENVIRONMENT.to_string(),
-                    passthrough_outcome(session, error),
+                    passthrough_status_class(session, error),
                 ),
             },
         };
         self.metrics.record_http_request(
-            route_kind.as_str(),
+            route_type.as_str(),
             &project_id,
             &environment,
-            outcome,
+            status_class,
             start.elapsed(),
         );
     }
 }
 
-/// The `http_requests_total` outcome label of an ingestion outcome.
-fn outcome_label(outcome: &IngestionOutcome) -> &'static str {
+/// The `status_class` metric label of an ingestion outcome.
+fn status_class_label(outcome: &IngestionOutcome) -> &'static str {
     match outcome {
-        IngestionOutcome::Accepted { .. } => "accepted",
-        IngestionOutcome::PayloadTooLarge => "too_large",
-        IngestionOutcome::Throttled { .. } => "throttled",
+        IngestionOutcome::Accepted { .. } => "2xx",
+        IngestionOutcome::PayloadTooLarge => "4xx",
+        IngestionOutcome::Throttled { .. } => "4xx",
     }
 }
 
-/// The `http_requests_total` outcome label of a pass-through request:
-/// `5xx` responses and proxy errors are `forwarded_error`.
-fn passthrough_outcome(session: &Session, error: Option<&Error>) -> &'static str {
+/// The `status_class` metric label of a pass-through request: proxy errors
+/// and missing responses count as `5xx`.
+fn passthrough_status_class(session: &Session, error: Option<&Error>) -> &'static str {
     if error.is_some() {
-        return "forwarded_error";
+        return "5xx";
     }
     match session.response_written() {
-        Some(response) if (500..=599).contains(&response.status.as_u16()) => "forwarded_error",
-        _ => "forwarded",
+        Some(response) => status_class(response.status.as_u16()),
+        None => "5xx",
     }
 }
 

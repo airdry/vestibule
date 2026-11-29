@@ -28,7 +28,7 @@ use crate::codec::{Envelope, Payload};
 use crate::config::{SharedSettings, UpstreamTarget};
 use crate::health::UpstreamHealthTracker;
 use crate::ingestion::{ForwardedMetadata, lock_wal};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, status_class};
 use crate::wal::{PendingRecord, Position, Wal};
 
 /// Tuning knobs of the delivery retry strategy.
@@ -126,6 +126,7 @@ impl DeliveryPool {
             policy: self.policy.clone(),
             health: Arc::clone(&self.health),
             metrics: Arc::clone(&self.metrics),
+            wal: Arc::clone(&self.wal),
         });
         let mut spawned_workers = 0;
 
@@ -481,6 +482,7 @@ struct WorkerContext {
     policy: RetryPolicy,
     health: Arc<UpstreamHealthTracker>,
     metrics: Arc<Metrics>,
+    wal: Arc<Mutex<Wal>>,
 }
 
 async fn run_worker(
@@ -499,17 +501,7 @@ async fn run_worker(
                 return;
             }
             throttle.acquire().await;
-            match send(
-                &context.client,
-                &context.target,
-                &job.request,
-                job.ids.len(),
-                &context.policy,
-                &context.health,
-                &context.metrics,
-            )
-            .await
-            {
+            match send(&context, &job.request, job.ids.len()).await {
                 Decision::Commit => {
                     let _ = events_tx.send(Event::Done(job.ids.clone())).await;
                     break;
@@ -537,22 +529,14 @@ async fn run_worker(
 /// `upstream_request_duration_seconds`, `upstream_batch_items`), and
 /// reports passive failures (transport errors, timeouts, `502`/`503`/
 /// `504`) to the health tracker.
-async fn send(
-    client: &reqwest::Client,
-    target: &UpstreamTarget,
-    request: &OutboundRequest,
-    items: usize,
-    policy: &RetryPolicy,
-    health: &UpstreamHealthTracker,
-    metrics: &Metrics,
-) -> Decision {
+async fn send(context: &WorkerContext, request: &OutboundRequest, items: usize) -> Decision {
     let start = Instant::now();
     let url = format!(
         "{}{}",
-        target.base_url(),
-        target.prefixed_path(&request.url)
+        context.target.base_url(),
+        context.target.prefixed_path(&request.url)
     );
-    let mut http = client.post(&url);
+    let mut http = context.client.post(&url);
     for (name, value) in &request.headers {
         http = http.header(name, value);
     }
@@ -560,34 +544,38 @@ async fn send(
         Ok(response) => response,
         Err(error) => {
             crate::log_warn!("delivery", "request to Upstream failed: {error}");
-            health.report_passive_failure();
-            metrics.record_upstream_attempt("error", start.elapsed());
+            context.health.report_passive_failure();
+            context
+                .metrics
+                .record_upstream_attempt("error", start.elapsed());
             return Decision::Retry;
         }
     };
     if matches!(response.status().as_u16(), 502..=504) {
-        health.report_passive_failure();
+        context.health.report_passive_failure();
     }
     let retry_after = response
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok());
     let status = response.status();
-    let outcome = match status.as_u16() {
-        200..=299 => "success",
-        429 => "throttled",
-        400..=499 => "dropped",
-        _ => "error",
-    };
+    let status_class = status_class(status.as_u16());
     let decision = classify_response(
         status,
         retry_after,
-        policy.initial_backoff,
-        policy.retry_after_cap,
+        context.policy.initial_backoff,
+        context.policy.retry_after_cap,
     );
-    metrics.record_upstream_attempt(outcome, start.elapsed());
+    context
+        .metrics
+        .record_upstream_attempt(status_class, start.elapsed());
     if matches!(decision, Decision::Commit) {
-        metrics.record_upstream_batch(outcome, items);
+        context.metrics.record_upstream_batch(items);
+        // An unrecoverable `4xx` (anything but `429`) drops the whole batch:
+        // the records are counted and the checkpoint commits past them.
+        if (400..=499).contains(&status.as_u16()) && status.as_u16() != 429 {
+            lock_wal(&context.wal).record_upstream_4xx_drops(items as u64);
+        }
     }
     decision
 }

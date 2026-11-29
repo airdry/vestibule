@@ -131,6 +131,8 @@ pub struct QueueDrops {
     pub expired: u64,
     /// Records deleted by `queue.max_bytes` overflow eviction.
     pub evicted: u64,
+    /// Records dropped after an unrecoverable `4xx` delivery rejection.
+    pub upstream_4xx: u64,
 }
 
 /// The durable `Ingestion Queue` stored in `queue.dir`.
@@ -335,6 +337,12 @@ impl Wal {
     /// `queue_dropped_total{reason}` on `/metrics`).
     pub fn drops(&self) -> QueueDrops {
         self.dropped
+    }
+
+    /// Counts records dropped after an unrecoverable `4xx` delivery
+    /// rejection (`queue_dropped_total{reason="upstream_4xx"}`).
+    pub fn record_upstream_4xx_drops(&mut self, count: u64) {
+        self.dropped.upstream_4xx += count;
     }
 
     /// Reports the queue utilization for `GET /status`: on-disk bytes of

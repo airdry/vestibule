@@ -28,6 +28,20 @@ const LATENCY_BUCKET_BOUNDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Upper bounds of the outbound batch size histogram buckets, in queued
+/// records. The implicit `+Inf` bucket is rendered automatically.
+const BATCH_ITEM_BUCKET_BOUNDS: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 200.0];
+
+/// Maps an HTTP status to its `status_class` metric label.
+pub fn status_class(status: u16) -> &'static str {
+    match status {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    }
+}
+
 /// Normalizes an `environment` metric label against the allowlist: listed
 /// values pass through verbatim, everything else (including the empty
 /// string and the codec's `"unknown"` placeholder) maps to `"other"`.
@@ -149,33 +163,35 @@ impl CounterFamily {
 }
 
 /// One histogram series: non-cumulative per-bucket counts plus the total
-/// count and the nanosecond-accurate sum.
+/// count and the sum of observed values.
 struct HistogramSeries {
     labels: Vec<(String, String)>,
     buckets: Vec<AtomicU64>,
     count: AtomicU64,
-    sum_nanos: AtomicU64,
+    /// Bit pattern of the f64 sum of observed values.
+    sum_bits: AtomicU64,
 }
 
 /// A histogram family: series are created lazily on first use.
 struct HistogramFamily {
     name: &'static str,
     help: &'static str,
+    bounds: &'static [f64],
     series: Mutex<HashMap<String, Arc<HistogramSeries>>>,
 }
 
 impl HistogramFamily {
-    fn new(name: &'static str, help: &'static str) -> Self {
+    fn new(name: &'static str, help: &'static str, bounds: &'static [f64]) -> Self {
         Self {
             name,
             help,
+            bounds,
             series: Mutex::new(HashMap::new()),
         }
     }
 
     /// Records one observation into the series identified by `labels`.
-    fn observe(&self, labels: Vec<(String, String)>, duration: Duration) {
-        let seconds = duration.as_secs_f64();
+    fn observe(&self, labels: Vec<(String, String)>, value: f64) {
         let key = series_key(&labels);
         let mut series = lock_series(&self.series);
         let sample = match series.get(&key) {
@@ -183,12 +199,9 @@ impl HistogramFamily {
             None => {
                 let created = Arc::new(HistogramSeries {
                     labels,
-                    buckets: LATENCY_BUCKET_BOUNDS
-                        .iter()
-                        .map(|_| AtomicU64::new(0))
-                        .collect(),
+                    buckets: self.bounds.iter().map(|_| AtomicU64::new(0)).collect(),
                     count: AtomicU64::new(0),
-                    sum_nanos: AtomicU64::new(0),
+                    sum_bits: AtomicU64::new(0.0f64.to_bits()),
                 });
                 series.insert(key, Arc::clone(&created));
                 created
@@ -196,16 +209,16 @@ impl HistogramFamily {
         };
         drop(series);
 
-        if let Some(bucket) = LATENCY_BUCKET_BOUNDS
-            .iter()
-            .position(|bound| seconds <= *bound)
-        {
+        if let Some(bucket) = self.bounds.iter().position(|bound| value <= *bound) {
             sample.buckets[bucket].fetch_add(1, Ordering::Relaxed);
         }
         sample.count.fetch_add(1, Ordering::Relaxed);
         sample
-            .sum_nanos
-            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+            .sum_bits
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                Some((f64::from_bits(bits) + value).to_bits())
+            })
+            .unwrap_or_else(|bits| bits);
     }
 
     /// Appends the family to `out`: cumulative `le` buckets, `+Inf`, `_sum`
@@ -220,7 +233,7 @@ impl HistogramFamily {
         ordered.sort_by_key(|sample| series_key(&sample.labels));
         for sample in ordered {
             let mut cumulative: u64 = 0;
-            for (index, bound) in LATENCY_BUCKET_BOUNDS.iter().enumerate() {
+            for (index, bound) in self.bounds.iter().enumerate() {
                 cumulative += sample.buckets[index].load(Ordering::Relaxed);
                 let mut labels = sample.labels.clone();
                 labels.push(("le".to_string(), format!("{bound}")));
@@ -237,7 +250,7 @@ impl HistogramFamily {
                 render_metric_name(self.name, &labels),
                 sample.count.load(Ordering::Relaxed)
             ));
-            let sum = sample.sum_nanos.load(Ordering::Relaxed) as f64 / 1e9;
+            let sum = f64::from_bits(sample.sum_bits.load(Ordering::Relaxed));
             let labels = render_labels_suffix(&sample.labels);
             out.push_str(&format!(
                 "{}_sum{} {}\n{}_count{} {}\n",
@@ -272,7 +285,7 @@ pub struct Metrics {
     ingest_items_total: CounterFamily,
     upstream_requests_total: CounterFamily,
     upstream_request_duration_seconds: HistogramFamily,
-    upstream_batch_items: CounterFamily,
+    upstream_batch_items: HistogramFamily,
 }
 
 impl Default for Metrics {
@@ -286,56 +299,57 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             http_requests_total: CounterFamily::new(
-                "http_requests_total",
-                "Requests received on the Data Plane port, by direction, route kind, project, environment and outcome.",
+                "vestibule_http_requests_total",
+                "Requests received on the Data Plane port, by direction, route type, project, environment and status class.",
             ),
             http_request_duration_seconds: HistogramFamily::new(
-                "http_request_duration_seconds",
+                "vestibule_http_request_duration_seconds",
                 "Latency of requests handled on the Data Plane port.",
+                &LATENCY_BUCKET_BOUNDS,
             ),
             ingest_items_total: CounterFamily::new(
-                "ingest_items_total",
+                "vestibule_ingest_items_total",
                 "Envelope and store Items evaluated against Rate Limit Rules, by project, environment, category and action.",
             ),
             upstream_requests_total: CounterFamily::new(
-                "upstream_requests_total",
-                "Delivery attempts sent to the Upstream, by outcome.",
+                "vestibule_upstream_requests_total",
+                "Delivery attempts sent to the Upstream, by status class.",
             ),
             upstream_request_duration_seconds: HistogramFamily::new(
-                "upstream_request_duration_seconds",
+                "vestibule_upstream_request_duration_seconds",
                 "Latency of delivery attempts sent to the Upstream.",
+                &LATENCY_BUCKET_BOUNDS,
             ),
-            upstream_batch_items: CounterFamily::new(
-                "upstream_batch_items",
-                "Queued records carried by completed outbound batches, by outcome.",
+            upstream_batch_items: HistogramFamily::new(
+                "vestibule_upstream_batch_items",
+                "Queued records carried by completed outbound batches.",
+                &BATCH_ITEM_BUCKET_BOUNDS,
             ),
         }
     }
 
     /// Records one inbound Data Plane request: the port-level RED pair of
-    /// `http_requests_total` and `http_request_duration_seconds`.
+    /// `vestibule_http_requests_total` and
+    /// `vestibule_http_request_duration_seconds`.
     pub fn record_http_request(
         &self,
-        route_kind: &str,
+        route_type: &str,
         project_id: &str,
         environment: &str,
-        outcome: &str,
+        status_class: &str,
         duration: Duration,
     ) {
         let counter_labels = vec![
             ("direction".to_string(), "inbound".to_string()),
-            ("route_kind".to_string(), route_kind.to_string()),
+            ("route_type".to_string(), route_type.to_string()),
             ("project_id".to_string(), project_id.to_string()),
             ("environment".to_string(), environment.to_string()),
-            ("outcome".to_string(), outcome.to_string()),
+            ("status_class".to_string(), status_class.to_string()),
         ];
         self.http_requests_total.increment(counter_labels);
-        let histogram_labels = vec![
-            ("route_kind".to_string(), route_kind.to_string()),
-            ("outcome".to_string(), outcome.to_string()),
-        ];
+        let histogram_labels = vec![("route_type".to_string(), route_type.to_string())];
         self.http_request_duration_seconds
-            .observe(histogram_labels, duration);
+            .observe(histogram_labels, duration.as_secs_f64());
     }
 
     /// Records the rate-limit outcome of one envelope or store Item.
@@ -355,19 +369,18 @@ impl Metrics {
     }
 
     /// Records one outbound delivery attempt to the `Upstream`.
-    pub fn record_upstream_attempt(&self, outcome: &str, duration: Duration) {
+    pub fn record_upstream_attempt(&self, status_class: &str, duration: Duration) {
         self.upstream_requests_total
-            .increment(vec![("outcome".to_string(), outcome.to_string())]);
-        self.upstream_request_duration_seconds
-            .observe(vec![("outcome".to_string(), outcome.to_string())], duration);
+            .increment(vec![("status_class".to_string(), status_class.to_string())]);
+        self.upstream_request_duration_seconds.observe(
+            vec![("status_class".to_string(), status_class.to_string())],
+            duration.as_secs_f64(),
+        );
     }
 
     /// Records the queued records carried by one completed outbound batch.
-    pub fn record_upstream_batch(&self, outcome: &str, items: usize) {
-        self.upstream_batch_items.increment_by(
-            vec![("outcome".to_string(), outcome.to_string())],
-            items as u64,
-        );
+    pub fn record_upstream_batch(&self, items: usize) {
+        self.upstream_batch_items.observe(Vec::new(), items as f64);
     }
 
     /// Renders every push family in the Prometheus text exposition format.
@@ -451,28 +464,22 @@ mod tests {
     #[test]
     fn renders_counters_in_the_text_exposition_format() {
         let metrics = Metrics::new();
-        metrics.record_http_request("ingest", "42", "prod", "accepted", Duration::from_millis(5));
-        metrics.record_http_request("ingest", "42", "prod", "accepted", Duration::from_millis(5));
-        metrics.record_http_request(
-            "ingest",
-            "42",
-            "prod",
-            "throttled",
-            Duration::from_millis(5),
-        );
+        metrics.record_http_request("ingest", "42", "prod", "2xx", Duration::from_millis(5));
+        metrics.record_http_request("ingest", "42", "prod", "2xx", Duration::from_millis(5));
+        metrics.record_http_request("ingest", "42", "prod", "4xx", Duration::from_millis(5));
 
         let text = metrics.render();
 
-        assert!(text.contains("# TYPE http_requests_total counter"));
+        assert!(text.contains("# TYPE vestibule_http_requests_total counter"));
         assert!(
             text.contains(
-                "http_requests_total{direction=\"inbound\",route_kind=\"ingest\",project_id=\"42\",environment=\"prod\",outcome=\"accepted\"} 2"
+                "vestibule_http_requests_total{direction=\"inbound\",route_type=\"ingest\",project_id=\"42\",environment=\"prod\",status_class=\"2xx\"} 2"
             ),
             "every inbound request is counted at the port, marked with the inbound direction:\n{text}"
         );
         assert!(
             text.contains(
-                "http_requests_total{direction=\"inbound\",route_kind=\"ingest\",project_id=\"42\",environment=\"prod\",outcome=\"throttled\"} 1"
+                "vestibule_http_requests_total{direction=\"inbound\",route_type=\"ingest\",project_id=\"42\",environment=\"prod\",status_class=\"4xx\"} 1"
             ),
             "{text}"
         );
@@ -481,52 +488,38 @@ mod tests {
     #[test]
     fn renders_the_request_latency_histogram() {
         let metrics = Metrics::new();
-        metrics.record_http_request(
-            "ingest",
-            "42",
-            "prod",
-            "accepted",
-            Duration::from_millis(600),
-        );
-        metrics.record_http_request(
-            "ingest",
-            "42",
-            "prod",
-            "accepted",
-            Duration::from_millis(40),
-        );
+        metrics.record_http_request("ingest", "42", "prod", "2xx", Duration::from_millis(600));
+        metrics.record_http_request("ingest", "42", "prod", "2xx", Duration::from_millis(40));
 
         let text = metrics.render();
 
-        assert!(text.contains("# TYPE http_request_duration_seconds histogram"));
+        assert!(text.contains("# TYPE vestibule_http_request_duration_seconds histogram"));
         assert!(
             text.contains(
-                "http_request_duration_seconds{route_kind=\"ingest\",outcome=\"accepted\",le=\"0.5\"} 1"
+                "vestibule_http_request_duration_seconds{route_type=\"ingest\",le=\"0.5\"} 1"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "http_request_duration_seconds{route_kind=\"ingest\",outcome=\"accepted\",le=\"1\"} 2"
+                "vestibule_http_request_duration_seconds{route_type=\"ingest\",le=\"1\"} 2"
             ),
             "buckets are cumulative",
         );
         assert!(
             text.contains(
-                "http_request_duration_seconds{route_kind=\"ingest\",outcome=\"accepted\",le=\"+Inf\"} 2"
+                "vestibule_http_request_duration_seconds{route_type=\"ingest\",le=\"+Inf\"} 2"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "http_request_duration_seconds_sum{route_kind=\"ingest\",outcome=\"accepted\"} 0.64"
+                "vestibule_http_request_duration_seconds_sum{route_type=\"ingest\"} 0.64"
             ),
             "{text}"
         );
         assert!(
-            text.contains(
-                "http_request_duration_seconds_count{route_kind=\"ingest\",outcome=\"accepted\"} 2"
-            ),
+            text.contains("vestibule_http_request_duration_seconds_count{route_type=\"ingest\"} 2"),
             "{text}"
         );
     }
@@ -536,8 +529,8 @@ mod tests {
         let metrics = Metrics::new();
         metrics.record_ingest_item("42", "prod", "event", "accepted");
         metrics.record_ingest_item("42", "other", "transaction", "throttled");
-        metrics.record_upstream_attempt("success", Duration::from_millis(10));
-        metrics.record_upstream_batch("success", 3);
+        metrics.record_upstream_attempt("2xx", Duration::from_millis(10));
+        metrics.record_upstream_batch(3);
 
         let text = metrics.render();
 
@@ -553,9 +546,12 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("upstream_requests_total{outcome=\"success\"} 1"));
-        assert!(text.contains("upstream_batch_items{outcome=\"success\"} 3"));
-        assert!(text.contains("# TYPE upstream_request_duration_seconds histogram"));
+        assert!(text.contains("vestibule_upstream_requests_total{status_class=\"2xx\"} 1"));
+        assert!(
+            text.contains("# TYPE vestibule_upstream_batch_items histogram"),
+            "the batch size is a histogram, not a counter:\n{text}"
+        );
+        assert!(text.contains("# TYPE vestibule_upstream_request_duration_seconds histogram"));
     }
 
     #[test]
@@ -576,21 +572,21 @@ mod tests {
     fn renders_scrape_time_samples() {
         let samples = vec![
             ScrapeSample {
-                name: "upstream_healthy",
+                name: "vestibule_upstream_healthy",
                 help: "1 while Upstream Health is Healthy.",
                 kind: "gauge",
                 labels: vec![],
                 value: 1.0,
             },
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Records dropped from the Ingestion Queue, by reason.",
                 kind: "counter",
-                labels: vec![("reason", "expired".to_string())],
+                labels: vec![("reason", "ttl".to_string())],
                 value: 2.0,
             },
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Records dropped from the Ingestion Queue, by reason.",
                 kind: "counter",
                 labels: vec![("reason", "overflow".to_string())],
@@ -600,10 +596,10 @@ mod tests {
 
         let text = render_scrape_samples(&samples);
 
-        assert!(text.contains("# TYPE upstream_healthy gauge"));
-        assert!(text.contains("upstream_healthy 1"));
-        assert!(text.contains("# TYPE queue_dropped_total counter"));
-        assert!(text.contains("queue_dropped_total{reason=\"expired\"} 2"));
-        assert!(text.contains("queue_dropped_total{reason=\"overflow\"} 0"));
+        assert!(text.contains("# TYPE vestibule_upstream_healthy gauge"));
+        assert!(text.contains("vestibule_upstream_healthy 1"));
+        assert!(text.contains("# TYPE vestibule_queue_dropped_total counter"));
+        assert!(text.contains("vestibule_queue_dropped_total{reason=\"ttl\"} 2"));
+        assert!(text.contains("vestibule_queue_dropped_total{reason=\"overflow\"} 0"));
     }
 }

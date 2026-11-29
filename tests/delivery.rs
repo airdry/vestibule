@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use support::{MockUpstream, UpstreamResponse, http_client};
+use support::{MockUpstream, UpstreamResponse, http_client, metric_value, scrape_metrics};
 
 use std::io::Read as _;
 
@@ -233,6 +233,15 @@ fn unrecoverable_4xx_drops_the_record_and_does_not_block_the_queue() {
         delivered,
         [b"bad payload".as_slice(), b"good payload".as_slice()]
     );
+
+    // The rejected record is counted in the spec'd drop reason.
+    support::wait_until(|| {
+        metric_value(
+            &scrape_metrics(&app),
+            "vestibule_queue_dropped_total",
+            &[("reason", "upstream_4xx")],
+        ) == Some(1.0)
+    });
 }
 
 #[test]
