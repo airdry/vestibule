@@ -26,6 +26,24 @@ fn start_delivery(upstream_responses: Vec<UpstreamResponse>) -> (support::TestAp
     (app, upstream)
 }
 
+/// Spins up the service with an `Upstream` URL carrying a path prefix and
+/// a response plan for the prefixed envelope route.
+fn start_delivery_with_prefix() -> (support::TestApp, MockUpstream) {
+    let upstream = MockUpstream::start(UpstreamResponse::ok("stored"));
+    upstream.set_responses_for_path(
+        "/internal/sentry/api/42/envelope/",
+        vec![UpstreamResponse::ok("stored")],
+    );
+    let config = support::config_yaml_with(
+        &format!("{}/internal/sentry", upstream.url()),
+        support::ephemeral_port(),
+        support::ephemeral_port(),
+        "",
+    );
+    let app = support::start_service(&config);
+    (app, upstream)
+}
+
 /// Posts a single ingestion request through the Data Plane.
 fn ingest(app: &support::TestApp, body: &str) {
     let response = http_client()
@@ -85,6 +103,28 @@ fn queued_payload_is_delivered_to_upstream_with_metadata() {
     );
     assert_eq!(forwarded.header("content-type"), Some("application/json"));
     assert_eq!(forwarded.body, br#"{"event_id":"aaa"}"#.to_vec());
+}
+
+#[test]
+fn delivery_applies_the_upstream_path_prefix() {
+    let (app, upstream) = start_delivery_with_prefix();
+
+    ingest(&app, r#"{"event_id":"aaa"}"#);
+
+    // Active probes also carry the prefix; wait for the delivery itself.
+    support::wait_until(|| {
+        support::non_probe_requests(&upstream)
+            .iter()
+            .any(|request| request.path.contains("/api/42/envelope/"))
+    });
+    let forwarded = support::non_probe_requests(&upstream)
+        .into_iter()
+        .find(|request| request.path.contains("/api/42/envelope/"))
+        .expect("delivered batch");
+    assert_eq!(
+        forwarded.path, "/internal/sentry/api/42/envelope/?sentry_key=abc123",
+        "delivery must prepend the upstream URL path prefix"
+    );
 }
 
 #[test]

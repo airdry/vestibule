@@ -546,15 +546,9 @@ async fn send(
 ) -> Decision {
     let start = Instant::now();
     let url = format!(
-        "{}://{}{}{}",
-        if target.tls { "https" } else { "http" },
-        target.host,
-        if is_default_port(target.tls, target.port) {
-            String::new()
-        } else {
-            format!(":{}", target.port)
-        },
-        request.url
+        "{}{}",
+        target.base_url(),
+        target.prefixed_path(&request.url)
     );
     let mut http = client.post(&url);
     for (name, value) in &request.headers {
@@ -714,10 +708,6 @@ fn classify_response(
 fn parse_retry_after(value: Option<&str>, cap: Duration) -> Option<Duration> {
     let seconds = value?.trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(seconds).min(cap))
-}
-
-fn is_default_port(tls: bool, port: u16) -> bool {
-    if tls { port == 443 } else { port == 80 }
 }
 
 #[cfg(test)]

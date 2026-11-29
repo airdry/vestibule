@@ -250,10 +250,9 @@ impl BackgroundService for HealthProber {
 /// healthcheck path.
 fn probe_url(target: &UpstreamTarget, healthcheck: &HealthcheckSettings) -> String {
     format!(
-        "{}{}{}",
+        "{}{}",
         target.base_url(),
-        target.path_prefix,
-        healthcheck.path
+        target.prefixed_path(&healthcheck.path)
     )
 }
 

@@ -867,6 +867,11 @@ impl UpstreamTarget {
             port
         )
     }
+
+    /// Prepends the `Upstream` URL path prefix to a request path.
+    pub fn prefixed_path(&self, path: &str) -> String {
+        format!("{}{}", self.path_prefix, path)
+    }
 }
 
 fn is_default_port(tls: bool, port: u16) -> bool {
