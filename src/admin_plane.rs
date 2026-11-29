@@ -79,6 +79,10 @@ impl StatusReport {
             },
             "config": {
                 "status": if reload.last_error.is_some() { "reload-failed" } else { "loaded" },
+                // The active config version: `0` for the startup file, +1
+                // per accepted reload (story 35). `reloads` is an alias of
+                // the same counter.
+                "version": reload.reloads,
                 "reloads": reload.reloads,
                 "last_reload_error": reload.last_error,
             },

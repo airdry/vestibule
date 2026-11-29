@@ -291,6 +291,46 @@ fn reloads_count(admin_url: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The `config.version` of a running `ServiceProcess`.
+fn config_version(admin_url: &str) -> u64 {
+    status_document(admin_url)["config"]["version"]
+        .as_u64()
+        .expect("config.version in /status")
+}
+
+/// `GET /status` exposes the active config version (story 35): `0` for the
+/// startup file, +1 per accepted reload, unchanged by rejected reloads.
+/// `config.reloads` stays as an alias of the same counter.
+#[test]
+fn status_exposes_the_active_config_version() {
+    let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));
+    let queue_dir = tempdir();
+    let (app, config_path) = start_with_config(&upstream.url(), &queue_dir, "");
+
+    // The startup file is version 0.
+    assert_eq!(config_version(&app.admin_url), 0);
+    assert_eq!(reloads_count(&app.admin_url), 0, "reloads aliases version");
+
+    // An accepted reload bumps the version.
+    let new_yaml = config_yaml_for(
+        &upstream.url(),
+        app.data_plane_addr_port(),
+        app.admin_addr_port(),
+        &queue_dir,
+        "ingest:\n  success_status_code: 200\n",
+    );
+    std::fs::write(&config_path, new_yaml).expect("write new config");
+    assert_eq!(reload(&app.admin_url).status().as_u16(), 200);
+    assert_eq!(config_version(&app.admin_url), 1);
+    assert_eq!(reloads_count(&app.admin_url), 1);
+
+    // A rejected reload leaves the version untouched.
+    std::fs::write(&config_path, "::: not valid yaml [{{\n").expect("write invalid config");
+    assert_eq!(reload(&app.admin_url).status().as_u16(), 400);
+    assert_eq!(config_version(&app.admin_url), 1);
+    assert_eq!(reloads_count(&app.admin_url), 1);
+}
+
 #[test]
 fn sighup_reloads_the_configuration() {
     let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));

@@ -23,6 +23,8 @@ One process, two HTTP listeners:
 | Data Plane | `8080` | Reverse proxy for all Sentry traffic. Ingestion routes (`/api/{project_id}/...`, `/api/store/`) are inspected, rate-limited and queued; everything else (UI, static assets, `/js-sdk/`, `/api/0/relays/`) is passed through untouched. |
 | Admin Plane | `8081` | `/healthz`, `/readyz`, `/metrics` (Prometheus), `/status`, `POST /reload`. |
 
+`GET /status` reports `Upstream Health`, queue utilization and the active configuration: `config.version` is `0` for the startup file and increments by one per accepted reload (a rejected reload leaves it untouched); `config.reloads` is an alias of the same counter, and `config.last_reload_error` carries the last validation failure.
+
 For every ingestion request `vestibule`:
 
 1. decompresses the body (`gzip`, `deflate`, `br`) and parses the Sentry `Envelope`;
