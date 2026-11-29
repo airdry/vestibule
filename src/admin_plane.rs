@@ -171,6 +171,13 @@ impl StatusReport {
                 labels: vec![("reason", "upstream_4xx".to_string())],
                 value: drops.upstream_4xx as f64,
             },
+            ScrapeSample {
+                name: "vestibule_queue_dropped_total",
+                help: "Ingestion Queue records dropped, by reason.",
+                kind: "counter",
+                labels: vec![("reason", "corrupt".to_string())],
+                value: drops.corrupt as f64,
+            },
         ]);
         text.push_str(&render_scrape_samples(&samples));
         text

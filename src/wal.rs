@@ -79,27 +79,18 @@ pub enum WalError {
 }
 
 /// Reads exactly 8 little-endian bytes as a `u64`.
-fn le_u64(bytes: &[u8]) -> Result<u64, FrameError> {
-    bytes
-        .try_into()
-        .map(u64::from_le_bytes)
-        .map_err(|_| FrameError::Corrupt)
+fn le_u64(bytes: &[u8]) -> Result<u64, ()> {
+    bytes.try_into().map(u64::from_le_bytes).map_err(|_| ())
 }
 
 /// Reads exactly 4 little-endian bytes as a `u32`.
-fn le_u32(bytes: &[u8]) -> Result<u32, FrameError> {
-    bytes
-        .try_into()
-        .map(u32::from_le_bytes)
-        .map_err(|_| FrameError::Corrupt)
+fn le_u32(bytes: &[u8]) -> Result<u32, ()> {
+    bytes.try_into().map(u32::from_le_bytes).map_err(|_| ())
 }
 
 /// Reads exactly 2 little-endian bytes as a `u16`.
-fn le_u16(bytes: &[u8]) -> Result<u16, FrameError> {
-    bytes
-        .try_into()
-        .map(u16::from_le_bytes)
-        .map_err(|_| FrameError::Corrupt)
+fn le_u16(bytes: &[u8]) -> Result<u16, ()> {
+    bytes.try_into().map(u16::from_le_bytes).map_err(|_| ())
 }
 
 impl WalError {
@@ -133,6 +124,30 @@ pub struct QueueDrops {
     pub evicted: u64,
     /// Records dropped after an unrecoverable `4xx` delivery rejection.
     pub upstream_4xx: u64,
+    /// Frames skipped because their checksum or decoding failed.
+    pub corrupt: u64,
+}
+
+/// The write/rollback surface of the active segment file. A trait object
+/// so tests can inject failing (torn) writes.
+trait SegmentWriter: Send {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    fn sync_data(&mut self) -> std::io::Result<()>;
+    fn set_len(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl SegmentWriter for File {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        Write::write_all(self, buf)
+    }
+
+    fn sync_data(&mut self) -> std::io::Result<()> {
+        File::sync_data(self)
+    }
+
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        File::set_len(self, len)
+    }
 }
 
 /// The durable `Ingestion Queue` stored in `queue.dir`.
@@ -144,7 +159,7 @@ pub struct Wal {
     fsync_mode: FsyncMode,
     clock: Arc<dyn Clock>,
     active_segment_id: u64,
-    active_file: File,
+    active_file: Box<dyn SegmentWriter>,
     active_size: u64,
     total_size: u64,
     /// Durable consumer checkpoint: every record before it is handled.
@@ -158,7 +173,7 @@ pub struct Wal {
 
 impl Wal {
     /// Opens (or creates) the WAL in `settings.dir`, recovering from any
-    /// incomplete or corrupt trailing frames.
+    /// incomplete trailing frames and excising corrupt ones.
     ///
     /// # Errors
     ///
@@ -173,14 +188,14 @@ impl Wal {
 
         let segment_ids = list_segment_ids(dir)?;
         let active_segment_id = segment_ids.last().copied().unwrap_or(1);
-        let active_file = open_segment_file(dir, active_segment_id)?;
+        let active_file = Box::new(open_segment_file(dir, active_segment_id)?);
         let active_size = active_file
             .metadata()
             .map_err(|source| WalError::io("read active segment metadata", source))?
             .len();
 
         let checkpoint = read_checkpoint(dir)?;
-        let (scan_pos, truncated) = recover(dir, checkpoint, &segment_ids)?;
+        let (scan_pos, truncated, corrupt_drops) = recover(dir, checkpoint, &segment_ids)?;
         let checkpoint = checkpoint.unwrap_or_default();
 
         let wal = Self {
@@ -200,7 +215,10 @@ impl Wal {
             total_size: total_segment_bytes(dir)?,
             checkpoint,
             scan_pos,
-            dropped: QueueDrops::default(),
+            dropped: QueueDrops {
+                corrupt: corrupt_drops,
+                ..QueueDrops::default()
+            },
         };
         wal.persist_checkpoint()?;
         Ok(wal)
@@ -218,9 +236,25 @@ impl Wal {
             self.rotate_segment()?;
         }
 
-        self.active_file
-            .write_all(&frame)
-            .map_err(|source| WalError::io("append record", source))?;
+        let pre_append_size = self.active_size;
+        if let Err(source) = self.active_file.write_all(&frame) {
+            // A partial write must not leave a torn frame that later
+            // appends are written after: roll the segment back to its
+            // pre-append size so the next append lands on a frame boundary.
+            match self.active_file.set_len(pre_append_size) {
+                Ok(()) => crate::log_warn!(
+                    "wal",
+                    "append failed ({source}); rolled the active segment back to \
+                     {pre_append_size} bytes"
+                ),
+                Err(rollback_error) => crate::log_error!(
+                    "wal",
+                    "append failed ({source}); rolling the active segment back to \
+                     {pre_append_size} bytes also failed: {rollback_error}"
+                ),
+            }
+            return Err(WalError::io("append record", source));
+        }
         if self.fsync_mode == FsyncMode::EveryWrite {
             self.sync()?;
         }
@@ -297,8 +331,32 @@ impl Wal {
                         offset: 0,
                     };
                 }
-                Err(FrameError::Incomplete | FrameError::Corrupt) => {
-                    return Ok(None);
+                Err(FrameError::Corrupt { span }) => {
+                    // Corruption policy: a fully present frame with a bad
+                    // checksum or payload is skipped (counted as
+                    // `queue_dropped_total{reason="corrupt"}`) and the scan
+                    // continues, so valid records after it stay deliverable.
+                    crate::log_warn!(
+                        "wal",
+                        "skipping corrupt frame at offset {offset} of segment {segment_id}"
+                    );
+                    self.dropped.corrupt += 1;
+                    self.scan_pos = Position {
+                        segment_id,
+                        offset: offset + span as u64,
+                    };
+                }
+                Err(FrameError::Incomplete) => {
+                    // A partial frame is a torn tail: nothing usable after
+                    // it in this segment (appends are sequential and rolled
+                    // back on failure).
+                    if segment_id == self.active_segment_id {
+                        return Ok(None);
+                    }
+                    self.scan_pos = Position {
+                        segment_id: segment_id + 1,
+                        offset: 0,
+                    };
                 }
             }
         }
@@ -368,19 +426,28 @@ impl Wal {
             } else {
                 0
             };
-            while let Some(frame) = read_frame_at(&mut file, offset)
-                .inspect_err(|error| {
-                    crate::log_warn!("wal", "skipping unreadable frame: {error:?}")
-                })
-                .ok()
-                .flatten()
-            {
-                pending_bytes += frame.len as u64;
-                pending_items += 1;
-                oldest = Some(oldest.map_or(frame.record.enqueued_at_unix_ms, |oldest| {
-                    oldest.min(frame.record.enqueued_at_unix_ms)
-                }));
-                offset += frame.len as u64;
+            // Same corruption policy as the delivery scan: skip fully
+            // present but wrong frames, stop at a torn tail.
+            loop {
+                match read_frame_at(&mut file, offset) {
+                    Ok(Some(frame)) => {
+                        pending_bytes += frame.len as u64;
+                        pending_items += 1;
+                        oldest = Some(oldest.map_or(frame.record.enqueued_at_unix_ms, |oldest| {
+                            oldest.min(frame.record.enqueued_at_unix_ms)
+                        }));
+                        offset += frame.len as u64;
+                    }
+                    Ok(None) => break,
+                    Err(FrameError::Corrupt { span }) => {
+                        crate::log_debug!(
+                            "wal",
+                            "utilization skipped a corrupt frame at offset {offset} of segment {segment_id}"
+                        );
+                        offset += span as u64;
+                    }
+                    Err(FrameError::Incomplete) => break,
+                }
             }
         }
         Ok(QueueUtilization {
@@ -393,7 +460,7 @@ impl Wal {
 
     fn rotate_segment(&mut self) -> Result<(), WalError> {
         self.active_segment_id += 1;
-        self.active_file = open_segment_file(&self.dir, self.active_segment_id)?;
+        self.active_file = Box::new(open_segment_file(&self.dir, self.active_segment_id)?);
         self.active_size = 0;
         Ok(())
     }
@@ -432,8 +499,8 @@ impl Wal {
         let tmp_path = self.dir.join(CHECKPOINT_TMP_FILE);
         let mut tmp = File::create(&tmp_path)
             .map_err(|source| WalError::io("create checkpoint temp file", source))?;
-        tmp.write_all(&self.checkpoint.segment_id.to_le_bytes())
-            .and_then(|()| tmp.write_all(&self.checkpoint.offset.to_le_bytes()))
+        Write::write_all(&mut tmp, &self.checkpoint.segment_id.to_le_bytes())
+            .and_then(|()| Write::write_all(&mut tmp, &self.checkpoint.offset.to_le_bytes()))
             .and_then(|()| tmp.sync_data())
             .map_err(|source| WalError::io("write checkpoint", source))?;
         drop(tmp);
@@ -446,15 +513,24 @@ fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
     dir.join(format!("{SEGMENT_PREFIX}{segment_id:020}{SEGMENT_SUFFIX}"))
 }
 
-/// Counts the records stored in one segment file (for overflow-eviction
-/// drop accounting).
+/// Counts the valid records stored in one segment file (for overflow-eviction
+/// drop accounting). Corrupt frames are skipped without counting: they were
+/// already counted as `corrupt` drops when the scan reached them, and the
+/// eviction must not count them twice.
 fn count_segment_records(dir: &Path, segment_id: u64) -> Result<u64, WalError> {
     let mut file = open_segment_file(dir, segment_id)?;
     let mut records = 0;
     let mut offset = 0;
-    while let Some(frame) = read_frame_at(&mut file, offset).ok().flatten() {
-        records += 1;
-        offset += frame.len as u64;
+    loop {
+        match read_frame_at(&mut file, offset) {
+            Ok(Some(frame)) => {
+                records += 1;
+                offset += frame.len as u64;
+            }
+            Ok(None) => break,
+            Err(FrameError::Corrupt { span }) => offset += span as u64,
+            Err(FrameError::Incomplete) => break,
+        }
     }
     Ok(records)
 }
@@ -541,24 +617,26 @@ fn read_checkpoint(dir: &Path) -> Result<Option<Position>, WalError> {
     }))
 }
 
-/// Scans segments from the checkpoint, truncating incomplete or corrupt
-/// trailing frames, and returns the resumed consumer position plus the id
-/// of the segment that was truncated (if any).
+/// Scans segments from the checkpoint, truncating incomplete trailing
+/// frames, excising (and counting) corrupt frames, and returns the resumed
+/// consumer position, the id of the resized segment (if any), and the
+/// number of corrupt frames removed.
 fn recover(
     dir: &Path,
     checkpoint: Option<Position>,
     segment_ids: &[u64],
-) -> Result<(Position, Option<u64>), WalError> {
+) -> Result<(Position, Option<u64>, u64), WalError> {
     let Some(from) = checkpoint else {
         let start = Position {
             segment_id: segment_ids.first().copied().unwrap_or(1),
             offset: 0,
         };
-        return Ok((start, None));
+        return Ok((start, None, 0));
     };
 
     let mut position = from;
     let mut truncated = None;
+    let mut corrupt_drops = 0;
 
     for &segment_id in segment_ids.iter().filter(|id| **id >= from.segment_id) {
         let path = segment_path(dir, segment_id);
@@ -567,7 +645,18 @@ fn recover(
         } else {
             0
         };
-        let size = file_size(&path)?;
+        let mut size = file_size(&path)?;
+        if segment_id == from.segment_id && start_offset > size {
+            // The checkpoint was fsynced but the segment tail was lost to a
+            // power failure: scanning beyond the segment end would make
+            // every future append invisible. Resume at the physical end of
+            // this segment; later segments (if any) still scan from 0.
+            position = Position {
+                segment_id,
+                offset: size,
+            };
+            continue;
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -578,7 +667,24 @@ fn recover(
             match read_frame_at(&mut file, offset) {
                 Ok(Some(frame)) => offset += frame.len as u64,
                 Ok(None) => break,
-                Err(FrameError::Incomplete | FrameError::Corrupt) => {
+                Err(FrameError::Corrupt { span }) => {
+                    // Corruption policy: a fully present but wrong frame is
+                    // excised so the valid records after it stay deliverable
+                    // and the skip is durable (the live scan and later
+                    // recoveries never see the frame again, keeping the
+                    // corrupt drop count exact). Only frames at or after the
+                    // checkpoint are scanned here, so shifting subsequent
+                    // frames left cannot invalidate a committed position.
+                    crate::log_warn!(
+                        "wal",
+                        "recovery excised a corrupt frame at offset {offset} of segment {segment_id}"
+                    );
+                    corrupt_drops += 1;
+                    excise_bytes(&mut file, offset, span as u64, size)?;
+                    size -= span as u64;
+                    truncated = Some(segment_id);
+                }
+                Err(FrameError::Incomplete) => {
                     file.set_len(offset)
                         .map_err(|source| WalError::io("truncate corrupt tail", source))?;
                     truncated = Some(segment_id);
@@ -586,12 +692,22 @@ fn recover(
                 }
             }
         }
-        if segment_id == from.segment_id && offset < start_offset {
-            position = Position { segment_id, offset };
-        }
     }
 
-    Ok((position, truncated))
+    Ok((position, truncated, corrupt_drops))
+}
+
+/// Removes `span` bytes at `offset` by shifting the rest of the file left
+/// and truncating the end.
+fn excise_bytes(mut file: &mut File, offset: u64, span: u64, size: u64) -> Result<(), WalError> {
+    let io = |source: std::io::Error| WalError::io("excise corrupt frame", source);
+    let remaining = (size - offset - span) as usize;
+    file.seek(SeekFrom::Start(offset + span)).map_err(io)?;
+    let mut tail = vec![0_u8; remaining];
+    file.read_exact(&mut tail).map_err(io)?;
+    file.seek(SeekFrom::Start(offset)).map_err(io)?;
+    Write::write_all(&mut file, &tail).map_err(io)?;
+    file.set_len(size - span).map_err(io)
 }
 
 /// A frame with its encoded length and decoded record.
@@ -602,17 +718,19 @@ struct Frame {
 
 #[derive(Debug)]
 enum FrameError {
-    /// A partial frame was found (crash mid-write).
+    /// A partial frame was found (crash mid-write): no usable span.
     Incomplete,
-    /// A complete-looking frame failed checksum or decoding.
-    Corrupt,
+    /// A complete-looking frame failed checksum or decoding. `span` is the
+    /// frame's full encoded length (header + data) taken from its length
+    /// prefix, so a scan can skip past it and continue with the next frame.
+    Corrupt { span: usize },
 }
 
 /// Reads the frame starting at `offset`; `Ok(None)` means clean EOF.
 fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameError> {
     if file
         .seek(SeekFrom::Start(offset))
-        .map_err(|_| FrameError::Corrupt)?
+        .map_err(|_| FrameError::Incomplete)?
         != offset
     {
         return Ok(None);
@@ -624,8 +742,8 @@ fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameErr
         ReadOutcome::Partial => return Err(FrameError::Incomplete),
         ReadOutcome::Full => {}
     }
-    let data_len = le_u32(&header[..4])? as usize;
-    let stored_crc = le_u32(&header[4..])?;
+    let data_len = u32::from_le_bytes(header[..4].try_into().expect("4 header bytes")) as usize;
+    let stored_crc = u32::from_le_bytes(header[4..].try_into().expect("4 header bytes"));
 
     let mut data = vec![0_u8; data_len];
     match read_exact(file, &mut data) {
@@ -634,15 +752,17 @@ fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameErr
     }
 
     if crc32fast::hash(&data) != stored_crc {
-        return Err(FrameError::Corrupt);
+        return Err(FrameError::Corrupt { span: data_len + 8 });
     }
 
-    decode_frame(&data).map(|record| {
-        Some(Frame {
-            record,
-            len: data_len + 8,
+    decode_frame(&data)
+        .map(|record| {
+            Some(Frame {
+                record,
+                len: data_len + 8,
+            })
         })
-    })
+        .map_err(|_| FrameError::Corrupt { span: data_len + 8 })
 }
 
 enum ReadOutcome {
@@ -670,11 +790,11 @@ fn read_exact(file: &mut File, buffer: &mut [u8]) -> ReadOutcome {
     ReadOutcome::Full
 }
 
-fn decode_frame(data: &[u8]) -> Result<WalRecord, FrameError> {
+fn decode_frame(data: &[u8]) -> Result<WalRecord, ()> {
     let mut cursor: usize = 0;
-    let take = |cursor: &mut usize, size: usize| -> Result<&[u8], FrameError> {
-        let end = cursor.checked_add(size).ok_or(FrameError::Corrupt)?;
-        let slice = data.get(*cursor..end).ok_or(FrameError::Corrupt)?;
+    let take = |cursor: &mut usize, size: usize| -> Result<&[u8], ()> {
+        let end = cursor.checked_add(size).ok_or(())?;
+        let slice = data.get(*cursor..end).ok_or(())?;
         *cursor = end;
         Ok(slice)
     };
@@ -688,7 +808,7 @@ fn decode_frame(data: &[u8]) -> Result<WalRecord, FrameError> {
     let body = take(&mut cursor, body_len)?.to_vec();
 
     if cursor != data.len() {
-        return Err(FrameError::Corrupt);
+        return Err(());
     }
 
     Ok(WalRecord {
@@ -1111,6 +1231,277 @@ mod tests {
         assert_eq!(pending.record.body, record_body(2));
         wal.commit(pending.position).expect("commit");
         assert!(wal.next_record().expect("read").is_none());
+    }
+
+    /// Flips the last byte of the `frame_index`-th frame (0-based) of the
+    /// segment, so its checksum no longer matches.
+    fn corrupt_last_byte_of_frame(dir: &Path, segment_id: u64, frame_index: usize) {
+        let path = segment_path(dir, segment_id);
+        let mut file = std::fs::File::open(&path).expect("open segment to corrupt a frame");
+        let mut offset = 0usize;
+        let mut span = 0usize;
+        for index in 0..=frame_index {
+            let frame = read_frame_at(&mut file, offset as u64)
+                .expect("read frame while locating the corruption target")
+                .expect("frame exists");
+            span = frame.len;
+            if index < frame_index {
+                offset += span;
+            }
+        }
+        let mut bytes = std::fs::read(&path).expect("read segment bytes");
+        bytes[offset + span - 1] ^= 0xff;
+        std::fs::write(&path, bytes).expect("write corrupted segment");
+    }
+
+    #[test]
+    fn skips_a_mid_segment_corrupt_frame_and_delivers_the_records_after_it() {
+        let dir = tempdir();
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("open wal");
+        append_record(&mut wal, 1);
+        append_record(&mut wal, 2);
+        append_record(&mut wal, 3);
+        drop(wal);
+
+        // Corrupt the middle frame: the frame is fully present but its
+        // checksum no longer matches.
+        corrupt_last_byte_of_frame(&dir, 1, 1);
+
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("reopen wal");
+        assert_eq!(
+            wal.drops().corrupt,
+            1,
+            "recovery must count the corrupt frame it skipped"
+        );
+
+        // Records before and after the corrupt frame stay deliverable.
+        let first = wal.next_record().expect("read").expect("record 1");
+        assert_eq!(first.record.body, record_body(1));
+        wal.commit(first.position).expect("commit");
+
+        let third = wal
+            .next_record()
+            .expect("read")
+            .expect("record 3 after the corrupt frame");
+        assert_eq!(third.record.body, record_body(3));
+        wal.commit(third.position).expect("commit");
+
+        assert!(
+            wal.next_record().expect("read drained").is_none(),
+            "no record may be stranded behind the corrupt frame"
+        );
+        assert_eq!(
+            wal.drops().corrupt,
+            1,
+            "the corrupt frame must be counted exactly once (recovery, not the live scan)"
+        );
+    }
+
+    #[test]
+    fn utilization_skips_a_mid_segment_corrupt_frame() {
+        let dir = tempdir();
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("open wal");
+        append_record(&mut wal, 1);
+        append_record(&mut wal, 2);
+        append_record(&mut wal, 3);
+        drop(wal);
+
+        corrupt_last_byte_of_frame(&dir, 1, 1);
+
+        let wal = Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("reopen wal");
+        let utilization = wal.utilization().expect("read queue utilization");
+        assert_eq!(
+            utilization.pending_items, 2,
+            "only the valid records count as pending"
+        );
+    }
+
+    #[test]
+    fn eviction_counts_the_valid_records_of_a_segment_with_a_corrupt_frame() {
+        let dir = tempdir();
+        let mut settings = test_settings(&dir);
+        // Three 52-byte frames fill segment 1 (156 bytes); record 4 rotates
+        // into segment 2. `max_bytes` stays above the pre-corruption total
+        // (208) so eviction only fires after the excision shrank segment 1.
+        settings.segment_size_bytes = 180;
+        settings.max_bytes = 210;
+
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("open wal");
+        for index in 1..=4 {
+            append_record(&mut wal, index);
+        }
+        drop(wal);
+
+        // Corrupt the middle frame of segment 1.
+        corrupt_last_byte_of_frame(&dir, 1, 1);
+
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("reopen wal");
+        assert_eq!(wal.drops().corrupt, 1, "recovery counted the corrupt frame");
+
+        // Overflow the budget: segment 1 (with the excised corrupt frame,
+        // now holding records 1 and 3) is evicted.
+        append_record(&mut wal, 5);
+        append_record(&mut wal, 6);
+
+        assert_eq!(
+            wal.drops().evicted,
+            2,
+            "both valid records of the evicted segment count as dropped"
+        );
+        assert_eq!(
+            wal.drops().corrupt,
+            1,
+            "the corrupt frame must not be counted a second time by the eviction"
+        );
+    }
+
+    /// A segment writer that can be told to fail the next write partway
+    /// through (simulating an `ENOSPC` mid-`write_all`).
+    struct FaultyWriter {
+        inner: File,
+        /// When `Some(n)`, the next write succeeds for its first `n` bytes
+        /// and then fails (one shot).
+        fault: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl SegmentWriter for FaultyWriter {
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let limit = self.fault.lock().expect("lock fault").take();
+            match limit {
+                Some(n) if n < buf.len() => {
+                    Write::write_all(&mut self.inner, &buf[..n])?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "injected short write",
+                    ))
+                }
+                _ => Write::write_all(&mut self.inner, buf),
+            }
+        }
+
+        fn sync_data(&mut self) -> std::io::Result<()> {
+            self.inner.sync_data()
+        }
+
+        fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+    }
+
+    /// Opens a fresh single-segment WAL whose active segment is the given
+    /// writer (no recovery needed).
+    fn open_with_writer(
+        dir: &Path,
+        settings: &QueueSettings,
+        clock: Arc<dyn Clock>,
+        writer: Box<dyn SegmentWriter>,
+    ) -> Wal {
+        std::fs::create_dir_all(dir).expect("create queue dir");
+        Wal {
+            dir: dir.to_path_buf(),
+            max_bytes: settings.max_bytes,
+            segment_size_bytes: settings.segment_size_bytes,
+            max_age: settings.max_age,
+            fsync_mode: settings.fsync_mode,
+            clock,
+            active_segment_id: 1,
+            active_file: writer,
+            active_size: 0,
+            total_size: 0,
+            checkpoint: Position::default(),
+            scan_pos: Position::default(),
+            dropped: QueueDrops::default(),
+        }
+    }
+
+    #[test]
+    fn a_failed_append_rolls_back_and_later_appends_stay_readable() {
+        let dir = tempdir();
+        let settings = test_settings(&dir);
+        let fault: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
+        let mut wal = open_with_writer(
+            &dir,
+            &settings,
+            MockClock::new(1_000),
+            Box::new(FaultyWriter {
+                inner: open_segment_file(&dir, 1).expect("open active segment"),
+                fault: Arc::clone(&fault),
+            }),
+        );
+        append_record(&mut wal, 1);
+
+        // Inject a short write: 3 bytes land, then the write fails.
+        *fault.lock().expect("lock fault") = Some(3);
+        assert!(
+            wal.append("/api/2/envelope/", "auth-2", &record_body(2))
+                .is_err(),
+            "the injected short write must fail the append"
+        );
+        *fault.lock().expect("lock fault") = None;
+
+        // The next append must not be written after a torn frame.
+        append_record(&mut wal, 3);
+        drop(wal);
+
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("reopen wal");
+        let first = wal.next_record().expect("read").expect("record 1");
+        assert_eq!(first.record.body, record_body(1));
+        wal.commit(first.position).expect("commit");
+        let third = wal
+            .next_record()
+            .expect("read")
+            .expect("record 3 after the failed append");
+        assert_eq!(third.record.body, record_body(3));
+        wal.commit(third.position).expect("commit");
+        assert!(wal.next_record().expect("read drained").is_none());
+        assert_eq!(
+            wal.drops().corrupt,
+            0,
+            "the rollback must leave no torn frame behind"
+        );
+    }
+
+    #[test]
+    fn appends_after_a_checkpoint_beyond_the_segment_end_stay_visible() {
+        let dir = tempdir();
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("open wal");
+        append_record(&mut wal, 1);
+        append_record(&mut wal, 2);
+        append_record(&mut wal, 3);
+        while let Some(pending) = wal.next_record().expect("read") {
+            wal.commit(pending.position).expect("commit");
+        }
+        drop(wal);
+
+        // Simulate a power loss that reverted the unfsynced tail: the
+        // fsynced checkpoint now lies beyond the segment end.
+        let segment = &segment_files(&dir)[0];
+        let full_len = std::fs::metadata(segment).expect("segment metadata").len();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(segment)
+            .expect("open segment");
+        file.set_len(full_len - 10).expect("truncate segment tail");
+        drop(file);
+
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("reopen wal");
+        assert!(
+            wal.next_record().expect("read").is_none(),
+            "the lost tail is gone"
+        );
+
+        // New appends must land where the scan can see them.
+        append_record(&mut wal, 4);
+        let pending = wal
+            .next_record()
+            .expect("read")
+            .expect("record 4 must be visible after the clamped recovery");
+        assert_eq!(pending.record.body, record_body(4));
     }
 
     #[test]
