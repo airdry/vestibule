@@ -241,11 +241,15 @@ struct Claim {
 }
 
 /// The grouping key of compatible envelope records: identical route
-/// (project) and credentials.
+/// (project) and verbatim credentials. The credential identity is the
+/// full `X-Sentry-Auth` header value, or the `sentry_key` query
+/// parameter when the header is absent — a merged request forwards only
+/// the first record's headers, so records whose credentials differ in
+/// any way must never share a group (ADR-0002).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GroupKey {
     route: String,
-    sentry_key: String,
+    credential: String,
 }
 
 /// A queued record split into its raw parts and its parsed envelope form.
@@ -296,10 +300,10 @@ impl Dispatcher {
         if claim.record.envelope.is_some() {
             let key = GroupKey {
                 route: claim.record.route.clone(),
-                sentry_key: claim
+                credential: claim
                     .record
                     .metadata
-                    .sentry_key()
+                    .credential_identity()
                     .unwrap_or_default()
                     .to_string(),
             };

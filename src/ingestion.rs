@@ -73,20 +73,37 @@ impl ForwardedMetadata {
         metadata
     }
 
+    /// The verbatim credential identity of this request: the full
+    /// `X-Sentry-Auth` header value when present, otherwise the
+    /// `sentry_key` query parameter. Merge Groups key on this value so
+    /// that records with different auth credentials are never combined
+    /// into one outbound request (ADR-0002): a merged request forwards
+    /// only the first record's headers, so anything but a verbatim match
+    /// would silently change the credentials of the others.
+    pub fn credential_identity(&self) -> Option<&str> {
+        if let Some(value) = self.auth_header() {
+            return Some(value);
+        }
+        sentry_key_from_query(&self.query)
+    }
+
     /// The normalized `sentry_key` credential carried by this request: from
     /// the `X-Sentry-Auth` header when present, otherwise from the
     /// `sentry_key` query parameter. `None` marks requests without a
     /// recognizable credential.
     pub fn sentry_key(&self) -> Option<&str> {
-        let auth_header = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-sentry-auth"))
-            .map(|(_, value)| value.as_str());
-        if let Some(value) = auth_header {
+        if let Some(value) = self.auth_header() {
             return sentry_key_from_auth_header(value);
         }
         sentry_key_from_query(&self.query)
+    }
+
+    /// The verbatim `X-Sentry-Auth` header value, if present.
+    fn auth_header(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-sentry-auth"))
+            .map(|(_, value)| value.as_str())
     }
 }
 
