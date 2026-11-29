@@ -33,8 +33,13 @@ const LATENCY_BUCKET_BOUNDS: [f64; 11] = [
 const BATCH_ITEM_BUCKET_BOUNDS: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 200.0];
 
 /// Maps an HTTP status to its `status_class` metric label.
+///
+/// Informational `1xx` statuses get their own class instead of falling
+/// into `5xx`: an interim response (e.g. `100 Continue` observed on the
+/// upstream hop) must not inflate the error rate.
 pub fn status_class(status: u16) -> &'static str {
     match status {
+        100..=199 => "1xx",
         200..=299 => "2xx",
         300..=399 => "3xx",
         400..=499 => "4xx",
@@ -456,6 +461,19 @@ pub fn render_scrape_samples(samples: &[ScrapeSample]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_class_buckets_every_status_range() {
+        assert_eq!(status_class(100), "1xx");
+        assert_eq!(status_class(101), "1xx");
+        assert_eq!(status_class(200), "2xx");
+        assert_eq!(status_class(302), "3xx");
+        assert_eq!(status_class(404), "4xx");
+        assert_eq!(status_class(429), "4xx");
+        assert_eq!(status_class(500), "5xx");
+        assert_eq!(status_class(599), "5xx");
+    }
+
 
     fn allowlist(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
