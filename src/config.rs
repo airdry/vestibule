@@ -614,7 +614,12 @@ impl Config {
             projects.insert(project_id, scope_from_raw(Some(raw_scope), path)?);
         }
         Ok(RateLimitSettings {
-            max_buckets: raw.max_buckets.unwrap_or(DEFAULT_MAX_BUCKETS),
+            max_buckets: positive_usize_or_default(
+                raw.max_buckets,
+                DEFAULT_MAX_BUCKETS,
+                "rate_limits.max_buckets",
+                path,
+            )?,
             bucket_ttl: non_zero_duration(
                 raw.bucket_ttl,
                 DEFAULT_BUCKET_TTL,
@@ -981,6 +986,22 @@ mod tests {
          \x20 timeout: 250ms\n";
         let config = Config::from_str(yaml, "<test config>").unwrap();
         assert_eq!(config.upstream.timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn rejects_zero_max_buckets() {
+        let yaml = format!(
+            "{}\
+             rate_limits:\n\
+             \x20 max_buckets: 0\n",
+            base_yaml()
+        );
+
+        let error = Config::from_str(&yaml, "<test config>").unwrap_err();
+        assert!(
+            error.to_string().contains("max_buckets"),
+            "the error must name the field, got {error}"
+        );
     }
 
     #[test]

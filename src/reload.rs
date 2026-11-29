@@ -269,6 +269,51 @@ impl BackgroundService for SighupReloader {
 mod tests {
     use super::*;
 
+    use crate::config::shared_settings;
+
+    #[test]
+    fn a_rejected_reload_keeps_the_previous_runtime_settings_active() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "server:\n\
+             \x20 data_plane_addr: \"127.0.0.1:18080\"\n\
+             \x20 admin_addr: \"127.0.0.1:18081\"\n\
+             upstream:\n\
+             \x20 url: \"http://127.0.0.1:18082\"\n",
+        )
+        .expect("write config");
+        let config = load_config(&path).expect("initial config parses");
+        let settings = shared_settings(&config);
+        let manager = ReloadManager::new(path.clone(), &config, Arc::clone(&settings));
+
+        // The rewritten config fails validation: max_buckets must be > 0.
+        std::fs::write(
+            &path,
+            "server:\n\
+             \x20 data_plane_addr: \"127.0.0.1:18080\"\n\
+             \x20 admin_addr: \"127.0.0.1:18081\"\n\
+             upstream:\n\
+             \x20 url: \"http://127.0.0.1:18082\"\n\
+             rate_limits:\n\
+             \x20 max_buckets: 0\n",
+        )
+        .expect("write invalid config");
+
+        let outcome = manager.reload();
+
+        assert!(
+            matches!(outcome, ReloadOutcome::Rejected { .. }),
+            "max_buckets: 0 must be rejected on reload, got {outcome:?}"
+        );
+        assert_eq!(
+            settings.load().rate_limits.max_buckets,
+            config.rate_limits.max_buckets,
+            "the previous runtime settings must stay active"
+        );
+    }
+
     #[test]
     fn watch_directory_returns_a_typed_error_for_an_unwatchable_directory() {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
