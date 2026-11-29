@@ -17,10 +17,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::config::ScopeRules;
+
 /// The fallback `environment` label value: every environment outside the
 /// configured allowlist (including missing ones) maps here, bounding the
 /// Prometheus cardinality.
 pub const OTHER_ENVIRONMENT: &str = "other";
+
+/// The bucket label value for project ids outside `rate_limits.projects`.
+pub const OTHER_PROJECT: &str = "other";
 
 /// Upper bounds of the latency histogram buckets, in seconds. The implicit
 /// `+Inf` bucket is rendered automatically.
@@ -44,6 +49,21 @@ pub fn status_class(status: u16) -> &'static str {
         300..=399 => "3xx",
         400..=499 => "4xx",
         _ => "5xx",
+    }
+}
+
+/// Bounds the `project_id` metric label cardinality: only projects
+/// configured in `rate_limits.projects` keep their own label value; every
+/// other id — unknown, malformed, or absent — is bucketed as `"other"`,
+/// mirroring the `environment` allowlist (spec story 37 extended to
+/// `project_id`).
+pub fn normalize_project_id<'a>(
+    configured: &HashMap<u64, ScopeRules>,
+    project_id: &'a str,
+) -> &'a str {
+    match project_id.parse::<u64>() {
+        Ok(id) if configured.contains_key(&id) => project_id,
+        _ => OTHER_PROJECT,
     }
 }
 
@@ -461,6 +481,38 @@ pub fn render_scrape_samples(samples: &[ScrapeSample]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_project_id_against_the_configured_projects() {
+        let mut configured = HashMap::new();
+        configured.insert(42u64, ScopeRules::default());
+
+        assert_eq!(
+            normalize_project_id(&configured, "42"),
+            "42",
+            "a configured project keeps its own label value"
+        );
+        assert_eq!(
+            normalize_project_id(&configured, "43"),
+            OTHER_PROJECT,
+            "an unknown project id is bucketed as other"
+        );
+        assert_eq!(
+            normalize_project_id(&configured, ""),
+            OTHER_PROJECT,
+            "an absent project id (store routes, pass-through) is bucketed as other"
+        );
+        assert_eq!(
+            normalize_project_id(&configured, "not-a-number"),
+            OTHER_PROJECT,
+            "a malformed project id is bucketed as other"
+        );
+        assert_eq!(
+            normalize_project_id(&HashMap::new(), "42"),
+            OTHER_PROJECT,
+            "without configured projects every id is bucketed as other"
+        );
+    }
 
     #[test]
     fn status_class_buckets_every_status_range() {

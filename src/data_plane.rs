@@ -13,7 +13,9 @@ use crate::decompression::{DecompressError, DecompressedBody, decompress};
 use crate::ingestion::{
     self, ForwardedMetadata, IngestionOutcome, IngestionPipeline, RateLimitDecision,
 };
-use crate::metrics::{Metrics, OTHER_ENVIRONMENT, normalize_environment, status_class};
+use crate::metrics::{
+    Metrics, OTHER_ENVIRONMENT, normalize_environment, normalize_project_id, status_class,
+};
 use crate::shutdown::ShutdownFlag;
 
 /// Pingora proxy that forwards `Pass-Through Traffic` to the configured
@@ -136,9 +138,18 @@ impl ProxyHttp for DataPlaneProxy {
             RouteKind::PassThrough
         };
         ctx.project_id = match ctx.route_type {
-            RouteKind::Ingest => ingestion::project_id(path)
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
+            RouteKind::Ingest => {
+                // The label cardinality is bounded at the source: unknown
+                // project ids never reach the series maps.
+                let snapshot = self.settings.load();
+                normalize_project_id(
+                    &snapshot.rate_limits.projects,
+                    &ingestion::project_id(path)
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                )
+                .to_string()
+            }
             RouteKind::PassThrough => String::new(),
         };
         if ctx.route_type == RouteKind::PassThrough {

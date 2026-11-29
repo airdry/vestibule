@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::codec::{ItemCategory, Payload};
 use crate::config::{RateLimitSettings, SharedSettings};
-use crate::metrics::{Metrics, normalize_environment};
+use crate::metrics::{Metrics, normalize_environment, normalize_project_id};
 use crate::rate_limit::{self, CheckItem, Decision, RateLimiter};
 use crate::wal::{Wal, WalError, lock_wal};
 
@@ -215,9 +215,15 @@ impl IngestionPipeline {
         let snapshot = self.settings.load();
         let (decision, items) =
             evaluate_detailed(&self.rate_limiter, &snapshot.rate_limits, route, payload);
-        let project = project_id(route)
-            .map(|id| id.to_string())
-            .unwrap_or_default();
+        // The label cardinality is bounded at the source: unknown project
+        // ids never reach the series maps.
+        let project = normalize_project_id(
+            &snapshot.rate_limits.projects,
+            &project_id(route)
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        )
+        .to_string();
         for item in items {
             self.metrics.record_ingest_item(
                 &project,

@@ -117,7 +117,8 @@ fn metrics_endpoint_serves_prometheus_text_with_gauges() {
 
 #[test]
 fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
-    let (app, upstream) = start();
+    // Project 42 is configured, so it keeps its own metric label.
+    let (app, upstream) = start_with("rate_limits:\n  projects:\n    42: {}\n");
 
     // One accepted ingestion request and one pass-through request: both
     // hit the Data Plane port, so both are counted in http_requests_total.
@@ -195,7 +196,7 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
 #[test]
 fn counts_throttled_requests_with_the_throttled_outcome() {
     let (app, _upstream) = start_with(
-        "rate_limits:\n  max_buckets: 100\n  defaults:\n    event: {rate: 1, burst: 1}\n",
+        "rate_limits:\n  max_buckets: 100\n  projects:\n    42: {}\n  defaults:\n    event: {rate: 1, burst: 1}\n",
     );
 
     // First request passes, second is fully throttled.
@@ -246,7 +247,7 @@ fn counts_throttled_requests_with_the_throttled_outcome() {
 #[test]
 fn buckets_ingest_items_by_environment_allowlist() {
     let (app, _upstream) = start_with(
-        "observability:\n  environment_label_allowlist: [dev]\nrate_limits:\n  max_buckets: 100\n",
+        "observability:\n  environment_label_allowlist: [dev]\nrate_limits:\n  max_buckets: 100\n  projects:\n    42: {}\n",
     );
 
     // One envelope with a dev item and a not-allowed production item.
@@ -574,4 +575,87 @@ fn config_reload_success_gauge_tracks_reload_outcomes() {
             &[],
         ) == Some(1.0)
     });
+}
+
+/// The `project_id` label cardinality is bounded (spec story 37 extended to
+/// `project_id`): only projects configured in `rate_limits.projects` keep
+/// their own label value; every unknown id is bucketed as `"other"`, so
+/// unauthenticated clients cannot grow the series maps without bound.
+#[test]
+fn bounds_the_project_id_label_cardinality() {
+    // Project 1 is configured; 2..=30 are not.
+    let (app, _upstream) = start_with("rate_limits:\n  projects:\n    1: {}\n");
+
+    // Requests for many distinct unknown project ids.
+    for id in 2..=31 {
+        let response = post_ingest(&app, &format!("/api/{id}/envelope/"), envelope("prod"));
+        assert_eq!(response.status().as_u16(), 201);
+    }
+    // The configured project keeps its own label.
+    let response = post_ingest(&app, "/api/1/envelope/", envelope("prod"));
+    assert_eq!(response.status().as_u16(), 201);
+
+    let samples = scrape_metrics(&app);
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_http_requests_total",
+            &[
+                ("direction", "inbound"),
+                ("route_type", "ingest"),
+                ("project_id", "1"),
+                ("environment", "prod"),
+                ("status_class", "2xx"),
+            ]
+        ),
+        Some(1.0),
+        "a configured project keeps its own label value"
+    );
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_http_requests_total",
+            &[
+                ("direction", "inbound"),
+                ("route_type", "ingest"),
+                ("project_id", "other"),
+                ("environment", "prod"),
+                ("status_class", "2xx"),
+            ]
+        ),
+        Some(30.0),
+        "every unknown project id is bucketed as other"
+    );
+    // No per-id series may exist for the unknown ids.
+    for id in 2..=31 {
+        assert_eq!(
+            metric_value(
+                &samples,
+                "vestibule_http_requests_total",
+                &[
+                    ("direction", "inbound"),
+                    ("route_type", "ingest"),
+                    ("project_id", &id.to_string()),
+                    ("environment", "prod"),
+                    ("status_class", "2xx"),
+                ]
+            ),
+            None,
+            "unknown project {id} must not get its own series"
+        );
+    }
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_ingest_items_total",
+            &[
+                ("project_id", "other"),
+                ("environment", "prod"),
+                ("category", "event"),
+                ("action", "accepted"),
+            ]
+        ),
+        Some(30.0),
+        "the item counter follows the same bucketing"
+    );
 }
