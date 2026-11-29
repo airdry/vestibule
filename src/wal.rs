@@ -407,9 +407,12 @@ impl Wal {
                 .map_err(|source| WalError::io("evict overflowed segment", source))?;
             self.total_size -= size;
 
+            // The evicted segment held (or preceded) the scan cursor:
+            // resume at the next surviving segment, not the active one,
+            // so records of intermediate closed segments stay readable.
             if self.scan_pos.segment_id <= oldest {
                 self.scan_pos = Position {
-                    segment_id: self.active_segment_id,
+                    segment_id: oldest + 1,
                     offset: 0,
                 };
             }
@@ -980,6 +983,58 @@ mod tests {
             seen,
             all_bodies[all_bodies.len() - seen.len()..],
             "surviving records must be the freshest ones in order"
+        );
+    }
+
+    #[test]
+    fn drop_oldest_advances_cursor_to_next_surviving_segment() {
+        let dir = tempdir();
+        let mut settings = test_settings(&dir);
+        settings.segment_size_bytes = 200;
+        settings.max_bytes = 500;
+
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("open wal");
+        for index in 1..=8 {
+            append_record(&mut wal, index);
+        }
+        // Three segments on disk: 1 (records 1-3), 2 (records 4-6) and
+        // the active segment 3 (records 7-8).
+        assert_eq!(segment_files(&dir).len(), 3, "expected three segments");
+
+        // Claim and commit every record of the oldest segment so the
+        // consumer cursor sits at the end of segment 1.
+        for _ in 0..3 {
+            let pending = wal.next_record().expect("read").expect("queued record");
+            wal.commit(pending.position).expect("commit");
+        }
+
+        // Overflow the budget: segment 1 is evicted while segments 2 and
+        // 3 still hold undelivered records.
+        for index in 9..=11 {
+            append_record(&mut wal, index);
+        }
+        assert_eq!(
+            segment_files(&dir).len(),
+            3,
+            "segment 1 evicted, segments 2, 3 and the active one remain"
+        );
+        assert_eq!(
+            wal.drops().evicted,
+            3,
+            "only the evicted segment's records count as dropped"
+        );
+
+        // Every record of the surviving segments must still be delivered,
+        // in order — none may be silently skipped by the eviction.
+        let mut seen = Vec::new();
+        while let Some(pending) = wal.next_record().expect("read") {
+            seen.push(pending.record.body);
+            wal.commit(pending.position).expect("commit");
+        }
+        let expected: Vec<Vec<u8>> = (4..=11).map(record_body).collect();
+        assert_eq!(
+            seen, expected,
+            "records of surviving segments must be delivered in order"
         );
     }
 
