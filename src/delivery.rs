@@ -582,7 +582,7 @@ async fn send(context: &WorkerContext, request: &OutboundRequest, items: usize) 
         // An unrecoverable `4xx` (anything but `429`) drops the whole batch:
         // the records are counted and the checkpoint commits past them.
         if (400..=499).contains(&status.as_u16()) && status.as_u16() != 429 {
-            lock_wal(&context.wal).record_upstream_4xx_drops(items as u64);
+            context.metrics.record_upstream_4xx_drops(items as u64);
         }
     }
     decision

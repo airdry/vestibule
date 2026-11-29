@@ -286,6 +286,9 @@ pub struct Metrics {
     upstream_requests_total: CounterFamily,
     upstream_request_duration_seconds: HistogramFamily,
     upstream_batch_items: HistogramFamily,
+    /// Records dropped after an unrecoverable `4xx` delivery rejection,
+    /// rendered as `vestibule_queue_dropped_total{reason="upstream_4xx"}`.
+    upstream_4xx_drops: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -298,6 +301,7 @@ impl Metrics {
     /// Builds an empty registry.
     pub fn new() -> Self {
         Self {
+            upstream_4xx_drops: AtomicU64::new(0),
             http_requests_total: CounterFamily::new(
                 "vestibule_http_requests_total",
                 "Requests received on the Data Plane port, by direction, route type, project, environment and status class.",
@@ -369,6 +373,17 @@ impl Metrics {
     }
 
     /// Records one outbound delivery attempt to the `Upstream`.
+    /// Counts records dropped after an unrecoverable `4xx` delivery
+    /// rejection (`vestibule_queue_dropped_total{reason="upstream_4xx"}`).
+    pub fn record_upstream_4xx_drops(&self, count: u64) {
+        self.upstream_4xx_drops.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// The cumulative `4xx` delivery drop count (rendered at scrape time).
+    pub fn upstream_4xx_drops(&self) -> u64 {
+        self.upstream_4xx_drops.load(Ordering::Relaxed)
+    }
+
     pub fn record_upstream_attempt(&self, status_class: &str, duration: Duration) {
         self.upstream_requests_total
             .increment(vec![("status_class".to_string(), status_class.to_string())]);
