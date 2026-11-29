@@ -28,8 +28,8 @@ use crate::codec::{Envelope, Payload};
 use crate::config::{SharedSettings, UpstreamTarget};
 use crate::health::UpstreamHealthTracker;
 use crate::ingestion::ForwardedMetadata;
-use crate::wal::lock_wal;
 use crate::metrics::{Metrics, status_class};
+use crate::wal::lock_wal;
 use crate::wal::{PendingRecord, Position, Wal};
 
 /// Tuning knobs of the delivery retry strategy.

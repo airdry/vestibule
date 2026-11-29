@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::clock::Clock;
 use crate::codec::ItemCategory;
 use crate::config::{RateLimitSettings, Rule, ScopeRules, SharedSettings};
-use crate::clock::Clock;
 
 /// The verdict for one item against its `Rate Limit Rule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,9 +190,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{CheckItem, Decision, RateLimiter, resolve_rule};
+    use crate::clock::Clock;
     use crate::codec::ItemCategory;
     use crate::config::{Config, RateLimitSettings, Rule, ScopeRules, shared_settings};
-    use crate::clock::Clock;
 
     fn rule(rate: f64, burst: u32) -> Option<Rule> {
         Some(Rule { rate, burst })

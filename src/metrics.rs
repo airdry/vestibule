@@ -474,7 +474,6 @@ mod tests {
         assert_eq!(status_class(599), "5xx");
     }
 
-
     fn allowlist(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
     }

@@ -16,10 +16,10 @@ use pingora::proxy::{ProxyHttp, Session};
 
 use crate::config::Config;
 use crate::health::UpstreamHealthTracker;
-use crate::wal::lock_wal;
 use crate::metrics::{Metrics, ScrapeSample, render_scrape_samples};
 use crate::reload::{ReloadManager, ReloadOutcome};
 use crate::shutdown::ShutdownFlag;
+use crate::wal::lock_wal;
 use crate::wal::{Wal, WalError};
 
 /// Errors surfaced by the Admin Plane status endpoints.
@@ -319,8 +319,8 @@ mod tests {
 
     use std::time::Duration;
 
-    use crate::config::{QueueSettings, shared_settings};
     use crate::clock::SystemClock;
+    use crate::config::{QueueSettings, shared_settings};
 
     /// A `StatusReport` wired to a WAL whose queue directory has been
     /// removed, so `utilization()` fails with a typed `WalError`. The

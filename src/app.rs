@@ -16,18 +16,18 @@ use pingora::proxy::http_proxy_service_with_name;
 use pingora::server::configuration::ServerConf;
 
 use crate::admin_plane::{AdminPlane, StatusReport};
+use crate::clock::SystemClock;
 use crate::config::{Config, FsyncMode, shared_settings};
 use crate::data_plane::DataPlaneProxy;
 use crate::delivery::{DeliveryPool, DeliveryPoolError, RetryPolicy};
 use crate::health::{HealthProber, HealthProberError, UpstreamHealthTracker};
 use crate::ingestion::IngestionPipeline;
-use crate::wal::lock_wal;
 use crate::logging;
 use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
 use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
 use crate::shutdown::{ShutdownFlag, WalFlusher};
-use crate::clock::SystemClock;
+use crate::wal::lock_wal;
 use crate::wal::{Wal, WalError};
 
 /// Pingora's grace period: an uninterruptible sleep that keeps the
