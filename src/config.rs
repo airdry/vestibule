@@ -92,7 +92,9 @@ pub struct Config {
 ///
 /// Startup-only fields (the `server` listen addresses and `queue.dir`)
 /// deliberately stay out: changing them after startup cannot take effect
-/// and is only warned about during reload.
+/// and is only warned about during reload. `server.shutdown_timeout` is
+/// the one `server` field that *is* hot-reloadable: the drain
+/// orchestration reads it from the snapshot when `SIGTERM` arrives.
 #[derive(Debug, Clone)]
 pub struct RuntimeSettings {
     pub ingest: IngestSettings,
@@ -103,6 +105,10 @@ pub struct RuntimeSettings {
     /// `upstream.healthcheck`: active probe settings.
     pub healthcheck: HealthcheckSettings,
     pub observability: ObservabilitySettings,
+    /// `server.shutdown_timeout`: the graceful-shutdown deadline for
+    /// in-flight work, read by the drain orchestration when `SIGTERM`
+    /// arrives (hot-reloadable, unlike the listen addresses).
+    pub shutdown_timeout: Duration,
 }
 
 /// Outbound batched delivery settings of the delivery worker pool.
@@ -387,6 +393,7 @@ impl Config {
             rate_limits: self.rate_limits.clone(),
             healthcheck: self.upstream.healthcheck.clone(),
             observability: self.observability.clone(),
+            shutdown_timeout: self.server.shutdown_timeout,
         }
     }
 

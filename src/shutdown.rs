@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
+use crate::config::SharedSettings;
 use crate::ingestion::lock_wal;
 use crate::wal::Wal;
 
@@ -109,32 +110,35 @@ const QUIESCE_POLL: Duration = Duration::from_millis(10);
 /// every in-flight `Ingestion Route` request has finished appending — or
 /// the `shutdown_timeout` deadline expires, whichever comes first — then
 /// durably syncs whatever they wrote and terminates the process with code
-/// `0`.
+/// `0`. The deadline is read from the hot-reloadable Runtime Settings
+/// snapshot when the shutdown broadcast arrives, so a reloaded
+/// `server.shutdown_timeout` bounds the next drain.
 pub struct WalFlusher {
     wal: Arc<Mutex<Wal>>,
     shutdown: ShutdownFlag,
-    timeout: Duration,
+    settings: SharedSettings,
 }
 
 impl WalFlusher {
-    pub fn new(wal: Arc<Mutex<Wal>>, shutdown: ShutdownFlag, timeout: Duration) -> Self {
+    pub fn new(wal: Arc<Mutex<Wal>>, shutdown: ShutdownFlag, settings: SharedSettings) -> Self {
         Self {
             wal,
             shutdown,
-            timeout,
+            settings,
         }
     }
 
     /// Waits until no `Ingestion Route` request is still appending, or the
     /// shutdown deadline expires — whichever comes first.
     async fn wait_for_ingestion_to_quiesce(&self) {
-        let deadline = Instant::now() + self.timeout;
+        let timeout = self.settings.load().shutdown_timeout;
+        let deadline = Instant::now() + timeout;
         while self.shutdown.in_flight_ingestion() > 0 {
             if Instant::now() >= deadline {
                 crate::log_warn!(
                     "shutdown",
-                    "shutdown deadline expired with {} in-flight ingestion request(s); \
-                     syncing the ingestion queue anyway",
+                    "shutdown deadline ({timeout:?}) expired with {} in-flight ingestion \
+                     request(s); syncing the ingestion queue anyway",
                     self.shutdown.in_flight_ingestion()
                 );
                 return;

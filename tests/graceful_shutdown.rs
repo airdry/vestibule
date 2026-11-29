@@ -215,6 +215,70 @@ fn shutdown_deadline_cuts_the_drain_short_and_the_process_still_exits_cleanly() 
     );
 }
 
+/// A reloaded `server.shutdown_timeout` bounds the drain of the next
+/// graceful shutdown: the deadline is read from the Runtime Settings
+/// snapshot when `SIGTERM` arrives, not from the startup config.
+#[test]
+fn a_reloaded_shutdown_timeout_bounds_the_next_drain() {
+    let upstream = MockUpstream::start(UpstreamResponse::ok("stored"));
+    let queue_dir = tempdir();
+    let data_plane_port = support::ephemeral_port();
+    let admin_port = support::ephemeral_port();
+    // A long startup timeout: if the reload were ignored, the drain would
+    // wait for the full 30s instead of the reloaded 1s.
+    let config_path = support::write_config(&shutdown_config(
+        &upstream.url(),
+        &queue_dir,
+        data_plane_port,
+        admin_port,
+        "30s",
+    ));
+    let service = ServiceProcess::start(&config_path);
+
+    // Reload to a short drain window.
+    let reloaded = shutdown_config(
+        &upstream.url(),
+        &queue_dir,
+        data_plane_port,
+        admin_port,
+        "1s",
+    );
+    std::fs::write(&config_path, reloaded).expect("rewrite config");
+    let response = http_client()
+        .post(format!("{}/reload", service.admin_url))
+        .send()
+        .expect("POST /reload");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "the reload must be applied"
+    );
+
+    // Hold an ingestion request in flight: the drain cannot quiesce, so
+    // the reloaded 1s deadline must cut it short.
+    let _stream = open_partial_ingestion_request(&service, PAYLOAD);
+
+    service.sigterm();
+
+    assert_eq!(
+        service.wait_within(Duration::from_secs(10)),
+        Some(0),
+        "the reloaded 1s deadline must cut the drain short (the startup 30s \
+         timeout would keep the process alive far longer)"
+    );
+
+    // The final sync still happened: the restarted service is healthy and
+    // the queue is drained.
+    let restarted = ServiceProcess::start(&config_path);
+    support::wait_until(|| {
+        http_client()
+            .get(format!("{}/healthz", restarted.admin_url))
+            .send()
+            .is_ok_and(|response| response.status().as_u16() == 200)
+    });
+    restarted.kill();
+}
+
 /// A process with no in-flight requests exits promptly: it must not sleep
 /// for the whole `shutdown_timeout` (nor for Pingora's grace period).
 #[test]

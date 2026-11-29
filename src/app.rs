@@ -28,9 +28,15 @@ use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
 use crate::shutdown::{ShutdownFlag, WalFlusher};
 use crate::wal::{SystemClock, Wal};
 
-/// Headroom above the whole drain (quiesce wait plus final sync) added to
-/// `shutdown_timeout` when sizing Pingora's grace period.
-const GRACE_PERIOD_MARGIN: Duration = Duration::from_secs(60);
+/// Pingora's grace period: an uninterruptible sleep that keeps the
+/// runtimes alive after the shutdown broadcast. It must outlast the whole
+/// drain (the hot-reloadable `shutdown_timeout` quiesce wait plus the
+/// final sync), so it is a fixed generous ceiling rather than a value
+/// derived from the startup config: a reloaded `shutdown_timeout` can grow
+/// after startup. The `WalFlusher` exits the process itself once the sync
+/// is done, so the ceiling never delays a quiesced exit; a hung drain is
+/// bounded by the orchestrator's own termination grace period.
+const GRACE_PERIOD_SECONDS: u64 = 60 * 60;
 
 /// Errors while assembling or starting the server.
 #[derive(Debug, thiserror::Error)]
@@ -57,16 +63,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     let mut server = Server::new_with_opt_and_conf(
         None,
         ServerConf {
-            // Pingora's grace period is an uninterruptible sleep that keeps
-            // the runtimes alive; it must outlast the whole drain (the
-            // `shutdown_timeout` quiesce wait plus the final sync) so the
-            // runtimes are never torn down underneath in-flight appends.
-            // The `WalFlusher` exits the process itself once the sync is
-            // done, so the margin never delays a quiesced exit.
-            grace_period_seconds: Some(
-                config.server.shutdown_timeout.as_secs() + GRACE_PERIOD_MARGIN.as_secs(),
-            ),
-            graceful_shutdown_timeout_seconds: Some(config.server.shutdown_timeout.as_secs()),
+            grace_period_seconds: Some(GRACE_PERIOD_SECONDS),
             ..ServerConf::default()
         },
     );
@@ -168,11 +165,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     ));
     server.add_service(background_service(
         "WAL Flusher",
-        WalFlusher::new(
-            Arc::clone(&wal),
-            shutdown_flag,
-            config.server.shutdown_timeout,
-        ),
+        WalFlusher::new(Arc::clone(&wal), shutdown_flag, Arc::clone(&shared)),
     ));
 
     server.add_service(data_plane);

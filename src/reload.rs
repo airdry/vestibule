@@ -272,6 +272,54 @@ mod tests {
     use crate::config::shared_settings;
 
     #[test]
+    fn a_reload_applies_a_changed_shutdown_timeout() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "server:\n\
+             \x20 data_plane_addr: \"127.0.0.1:18080\"\n\
+             \x20 admin_addr: \"127.0.0.1:18081\"\n\
+             upstream:\n\
+             \x20 url: \"http://127.0.0.1:18082\"\n",
+        )
+        .expect("write config");
+        let config = load_config(&path).expect("initial config parses");
+        let settings = shared_settings(&config);
+        let manager = ReloadManager::new(path.clone(), &config, Arc::clone(&settings));
+        assert_eq!(
+            settings.load().shutdown_timeout,
+            Duration::from_secs(30),
+            "the default shutdown_timeout is active at startup"
+        );
+
+        // `shutdown_timeout` is hot-reloadable: the rewritten value must be
+        // applied, not warned about as a startup-only field.
+        std::fs::write(
+            &path,
+            "server:\n\
+             \x20 data_plane_addr: \"127.0.0.1:18080\"\n\
+             \x20 admin_addr: \"127.0.0.1:18081\"\n\
+             \x20 shutdown_timeout: 5s\n\
+             upstream:\n\
+             \x20 url: \"http://127.0.0.1:18082\"\n",
+        )
+        .expect("write config with a new shutdown_timeout");
+
+        let outcome = manager.reload();
+
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied),
+            "a changed shutdown_timeout must be applied, got {outcome:?}"
+        );
+        assert_eq!(
+            settings.load().shutdown_timeout,
+            Duration::from_secs(5),
+            "the reloaded shutdown_timeout must be active"
+        );
+    }
+
+    #[test]
     fn a_rejected_reload_keeps_the_previous_runtime_settings_active() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("config.yaml");

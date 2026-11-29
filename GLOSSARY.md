@@ -56,7 +56,7 @@ A set of queued `/envelope/` records sharing one `(route, credentials)` key, eli
 _Avoid_: batch key, group key
 
 **Runtime Settings**:
-The hot-reloadable slice of the YAML configuration (rate limits, healthcheck, batching, queue TTL, success status code, log level), published as one atomic snapshot; startup-only fields (listen addresses, `queue.dir`) stay out.
+The hot-reloadable slice of the YAML configuration (rate limits, healthcheck, batching, queue TTL, success status code, log level, `shutdown_timeout`), published as one atomic snapshot; startup-only fields (listen addresses, `queue.dir`) stay out.
 _Avoid_: dynamic config, live config, runtime config
 
 **Reload**:
@@ -64,5 +64,5 @@ One validated application of the YAML configuration file to the Runtime Settings
 _Avoid_: refresh, reconfigure, config push
 
 **Graceful Shutdown**:
-The `SIGTERM` sequence: `/readyz` flips to `503`, new connections stop being accepted, in-flight ingestion writes finish within `shutdown_timeout`, the Ingestion Queue and Checkpoint are flushed and `fsync`ed, and the process exits with code `0`.
+The `SIGTERM` sequence: `/readyz` flips to `503`, new connections stop being accepted, in-flight ingestion writes finish within the hot-reloadable `shutdown_timeout`, the Ingestion Queue and Checkpoint are flushed and `fsync`ed, and the process exits with code `0`.
 _Avoid_: drain mode, soft stop, termination handler
