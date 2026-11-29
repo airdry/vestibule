@@ -71,6 +71,24 @@ impl RouteKind {
     }
 }
 
+/// The result of handling an `Ingestion Route` request: the outcome plus
+/// the normalized request-level `environment` metric label (the store
+/// event's or the first envelope Item's environment, bucketed by the
+/// allowlist) that travels with it.
+struct IngestionResult {
+    outcome: IngestionOutcome,
+    environment: String,
+}
+
+impl IngestionResult {
+    fn new(outcome: IngestionOutcome, environment: String) -> Self {
+        Self {
+            outcome,
+            environment,
+        }
+    }
+}
+
 /// Ingestion labels resolved while handling an `Ingestion Route` request.
 struct IngestLabels {
     environment: String,
@@ -132,12 +150,12 @@ impl ProxyHttp for DataPlaneProxy {
         // Held until the request has finished appending, so the shutdown
         // flusher waits for it (or the deadline) before the final sync.
         let _in_flight = self.shutdown.track_ingestion();
-        let (outcome, environment) = self.ingest(session).await?;
+        let result = self.ingest(session).await?;
         ctx.ingest = Some(IngestLabels {
-            environment,
-            status_class: status_class_label(&outcome),
+            environment: result.environment,
+            status_class: status_class_label(&result.outcome),
         });
-        match outcome {
+        match result.outcome {
             IngestionOutcome::Accepted {
                 event_id,
                 rate_limits,
@@ -244,16 +262,12 @@ fn passthrough_status_class(session: &Session, error: Option<&Error>) -> &'stati
 impl DataPlaneProxy {
     /// Reads the ingestion request body, decompresses it for inspection,
     /// and appends the original bytes to the `Ingestion Queue`.
-    ///
-    /// Returns the outcome plus the normalized request-level `environment`
-    /// label (the store event's or the first envelope Item's environment,
-    /// bucketed by the allowlist).
-    async fn ingest(&self, session: &mut Session) -> Result<(IngestionOutcome, String)> {
+    async fn ingest(&self, session: &mut Session) -> Result<IngestionResult> {
         let (route, auth) = capture_request_metadata(session);
         let max_body_bytes = self.ingestion.max_compressed_body_bytes() as usize;
 
         if content_length_exceeds(session, max_body_bytes) {
-            return Ok((
+            return Ok(IngestionResult::new(
                 IngestionOutcome::PayloadTooLarge,
                 OTHER_ENVIRONMENT.to_string(),
             ));
@@ -262,7 +276,7 @@ impl DataPlaneProxy {
         let body = match read_limited_body(session, max_body_bytes).await? {
             Some(body) => body,
             None => {
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::PayloadTooLarge,
                     OTHER_ENVIRONMENT.to_string(),
                 ));
@@ -278,7 +292,7 @@ impl DataPlaneProxy {
         ) {
             Inspection::Accepted(payload) => payload,
             Inspection::TooLarge => {
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::PayloadTooLarge,
                     OTHER_ENVIRONMENT.to_string(),
                 ));
@@ -297,7 +311,7 @@ impl DataPlaneProxy {
             RateLimitDecision::PartiallyDenied { body, rate_limits } => {
                 let auth = ingestion::strip_content_encoding(&auth);
                 accept(self, &route, &auth, &body)?;
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::Accepted {
                         event_id,
                         rate_limits: Some(rate_limits),
@@ -309,7 +323,7 @@ impl DataPlaneProxy {
                 rate_limits,
                 retry_after,
             } => {
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::RateLimited {
                         rate_limits,
                         retry_after,
@@ -320,7 +334,7 @@ impl DataPlaneProxy {
         };
 
         accept(self, &route, &auth, &body)?;
-        Ok((
+        Ok(IngestionResult::new(
             IngestionOutcome::Accepted {
                 event_id,
                 rate_limits: None,
