@@ -395,11 +395,9 @@ fn build_singleton_job(claim: Claim) -> Job {
 /// without a parseable envelope.
 fn build_merged_jobs(route: String, claims: Vec<Claim>) -> Vec<Job> {
     // A single-record batch is forwarded verbatim: nothing to merge.
-    if claims.len() == 1 {
-        let claim = claims
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| unreachable!("claims.len() == 1 was checked"));
+    if let [_] = claims[..] {
+        let mut claims = claims;
+        let claim = claims.swap_remove(0);
         return vec![build_singleton_job(claim)];
     }
     let mut envelopes: Vec<Envelope> = Vec::with_capacity(claims.len());

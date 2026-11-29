@@ -398,17 +398,13 @@ pub struct ScrapeSample {
 /// metric name, then every sample line of that family.
 pub fn render_scrape_samples(samples: &[ScrapeSample]) -> String {
     let mut out = String::new();
-    let mut names: Vec<&str> = Vec::new();
+    let mut families: Vec<(&str, &ScrapeSample)> = Vec::new();
     for sample in samples {
-        if !names.contains(&sample.name) {
-            names.push(sample.name);
+        if !families.iter().any(|(name, _)| *name == sample.name) {
+            families.push((sample.name, sample));
         }
     }
-    for name in names {
-        let family = samples
-            .iter()
-            .find(|sample| sample.name == name)
-            .expect("every name came from the samples");
+    for (name, family) in families {
         out.push_str(&format!(
             "# HELP {name} {}\n# TYPE {name} {}\n",
             family.help, family.kind
@@ -569,6 +565,11 @@ mod tests {
             "a\\\"b\\\\c\\nd",
             "quotes, backslashes and newlines must be escaped"
         );
+    }
+
+    #[test]
+    fn renders_nothing_for_no_scrape_samples() {
+        assert_eq!(render_scrape_samples(&[]), "");
     }
 
     #[test]
