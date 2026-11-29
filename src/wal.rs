@@ -156,7 +156,7 @@ pub struct Wal {
     /// In-memory scan cursor pointing at the next record to claim; may
     /// run ahead of `checkpoint` while claimed records are in flight.
     scan_pos: Position,
-    /// Cumulative drops, surfaced as `queue_dropped_total{reason}`.
+    /// Cumulative drops, surfaced as `vestibule_queue_dropped_total{reason}`.
     dropped: QueueDrops,
 }
 
@@ -323,7 +323,7 @@ impl Wal {
                 Err(FrameError::Corrupt { span }) => {
                     // Corruption policy: a fully present frame with a bad
                     // checksum or payload is skipped (counted as
-                    // `queue_dropped_total{reason="corrupt"}`) and the scan
+                    // `vestibule_queue_dropped_total{reason="corrupt"}`) and the scan
                     // continues, so valid records after it stay deliverable.
                     crate::log_warn!(
                         "wal",
@@ -381,13 +381,13 @@ impl Wal {
     }
 
     /// Cumulative record drops, by reason (rendered as
-    /// `queue_dropped_total{reason}` on `/metrics`).
+    /// `vestibule_queue_dropped_total{reason}` on `/metrics`).
     pub fn drops(&self) -> QueueDrops {
         self.dropped
     }
 
     /// Counts records dropped after an unrecoverable `4xx` delivery
-    /// rejection (`queue_dropped_total{reason="upstream_4xx"}`).
+    /// rejection (`vestibule_queue_dropped_total{reason="upstream_4xx"}`).
     pub fn record_upstream_4xx_drops(&mut self, count: u64) {
         self.dropped.upstream_4xx += count;
     }

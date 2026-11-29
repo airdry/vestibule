@@ -8,7 +8,7 @@
 //!
 //! Inbound requests are counted at the Data Plane port: every request the
 //! listener accepts — `Ingestion Route` and `Pass-Through Traffic` alike —
-//! lands in `http_requests_total{direction="inbound",...}` exactly once.
+//! lands in `vestibule_http_requests_total{direction="inbound",...}` exactly once.
 //! What the service sends onwards to the `Upstream` is counted separately
 //! in the `upstream_*` families, never mixed into the inbound counter.
 
