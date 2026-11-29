@@ -21,6 +21,14 @@ use notify::Watcher;
 
 use crate::config::{Config, SharedSettings, load_config};
 
+/// Errors surfaced when starting the config file watcher.
+#[derive(Debug, thiserror::Error)]
+pub enum WatcherError {
+    /// The `notify` watcher could not be created or registered.
+    #[error("failed to watch the config directory: {0}")]
+    Notify(#[from] notify::Error),
+}
+
 /// How long reload triggers are debounced, absorbing editor write patterns
 /// and the rename dance of atomic symlink swaps.
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -206,15 +214,13 @@ impl ConfigWatcher {
 fn watch_directory(
     config_path: &Path,
     events: mpsc::UnboundedSender<notify::Result<notify::Event>>,
-) -> Result<notify::RecommendedWatcher, String> {
+) -> Result<notify::RecommendedWatcher, WatcherError> {
     let parent = config_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut watcher = notify::recommended_watcher(events).map_err(|error| error.to_string())?;
-    watcher
-        .watch(parent, notify::RecursiveMode::NonRecursive)
-        .map_err(|error| error.to_string())?;
+    let mut watcher = notify::recommended_watcher(events)?;
+    watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
     Ok(watcher)
 }
 
@@ -256,5 +262,24 @@ impl BackgroundService for SighupReloader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_directory_returns_a_typed_error_for_an_unwatchable_directory() {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let error = watch_directory(
+            Path::new("/nonexistent-vestibule-parent/config.yaml"),
+            events_tx,
+        )
+        .expect_err("watching a missing directory fails");
+        assert!(
+            matches!(error, WatcherError::Notify(_)),
+            "the typed notify error must surface, got {error:?}"
+        );
     }
 }

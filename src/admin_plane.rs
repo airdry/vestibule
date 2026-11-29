@@ -20,7 +20,15 @@ use crate::ingestion::lock_wal;
 use crate::metrics::{Metrics, ScrapeSample, render_scrape_samples};
 use crate::reload::{ReloadManager, ReloadOutcome};
 use crate::shutdown::ShutdownFlag;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalError};
+
+/// Errors surfaced by the Admin Plane status endpoints.
+#[derive(Debug, thiserror::Error)]
+pub enum AdminError {
+    /// Reading the `Ingestion Queue` utilization failed.
+    #[error("failed to read the ingestion queue: {0}")]
+    Queue(#[from] WalError),
+}
 
 /// Shared state reported on the Admin Plane status endpoints.
 pub struct StatusReport {
@@ -54,10 +62,8 @@ impl StatusReport {
     }
 
     /// The `GET /status` document as JSON.
-    fn status_json(&self) -> Result<serde_json::Value, String> {
-        let utilization = lock_wal(&self.wal)
-            .utilization()
-            .map_err(|error| error.to_string())?;
+    fn status_json(&self) -> Result<serde_json::Value, AdminError> {
+        let utilization = lock_wal(&self.wal).utilization()?;
         let reload = self.reload.state();
         Ok(serde_json::json!({
             "upstream": {
@@ -243,8 +249,8 @@ impl ProxyHttp for AdminPlane {
                     let body = format!("{document}\n");
                     respond_json(session, 200, body).await?;
                 }
-                Err(message) => {
-                    let body = format!("{}\n", serde_json::json!({ "error": message }));
+                Err(error) => {
+                    let body = format!("{}\n", serde_json::json!({ "error": error.to_string() }));
                     respond_json(session, 500, body).await?;
                 }
             },
@@ -291,4 +297,63 @@ async fn respond_prometheus(session: &mut Session, body: String) -> Result<()> {
     session
         .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use crate::config::{QueueSettings, shared_settings};
+    use crate::wal::SystemClock;
+
+    /// A `StatusReport` wired to a WAL whose queue directory has been
+    /// removed, so `utilization()` fails with a typed `WalError`. The
+    /// returned `TempDir` must be kept alive for the duration of the test.
+    fn status_with_broken_queue() -> (StatusReport, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let settings = QueueSettings {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1024 * 1024,
+            segment_size_bytes: 1024 * 1024,
+            max_age: Duration::from_secs(3600),
+            overflow_policy: crate::config::OverflowPolicy::DropOldest,
+            fsync_mode: crate::config::FsyncMode::EveryWrite,
+            fsync_interval: Duration::from_millis(200),
+        };
+        let wal = Wal::open(dir.path(), &settings, Arc::new(SystemClock)).expect("open wal");
+        std::fs::remove_dir_all(dir.path()).expect("remove queue dir");
+
+        let yaml = "server:\n\
+                     \x20 data_plane_addr: \"127.0.0.1:0\"\n\
+                     \x20 admin_addr: \"127.0.0.1:0\"\n\
+                     upstream:\n\
+                     \x20 url: \"http://127.0.0.1:1\"\n\
+                     queue:\n\
+                     \x20 dir: \"/tmp/unused\"\n";
+        let config = Config::from_str(yaml, "<test config>").expect("parse test config");
+        let status = StatusReport::new(
+            Arc::new(UpstreamHealthTracker::new(shared_settings(&config))),
+            Arc::new(std::sync::Mutex::new(wal)),
+            &config,
+            Arc::new(ReloadManager::new(
+                std::path::PathBuf::from("/tmp/unused"),
+                &config,
+                shared_settings(&config),
+            )),
+            Arc::new(Metrics::new()),
+        );
+        (status, dir)
+    }
+
+    #[test]
+    fn status_json_propagates_a_typed_queue_error() {
+        let (status, _dir) = status_with_broken_queue();
+        let error = status.status_json().expect_err("queue read failed");
+        assert!(
+            matches!(error, AdminError::Queue(crate::wal::WalError::Io { .. })),
+            "the typed WAL error must reach the handler, got {error:?}"
+        );
+    }
 }
