@@ -153,11 +153,11 @@ impl ProxyHttp for DataPlaneProxy {
             IngestionOutcome::PayloadTooLarge => {
                 session.respond_error(413).await?;
             }
-            IngestionOutcome::Throttled {
+            IngestionOutcome::RateLimited {
                 rate_limits,
                 retry_after,
             } => {
-                respond_throttled(session, &rate_limits, retry_after).await?;
+                respond_rate_limited(session, &rate_limits, retry_after).await?;
             }
         }
         Ok(true)
@@ -225,7 +225,7 @@ fn status_class_label(outcome: &IngestionOutcome) -> &'static str {
     match outcome {
         IngestionOutcome::Accepted { .. } => "2xx",
         IngestionOutcome::PayloadTooLarge => "4xx",
-        IngestionOutcome::Throttled { .. } => "4xx",
+        IngestionOutcome::RateLimited { .. } => "4xx",
     }
 }
 
@@ -310,7 +310,7 @@ impl DataPlaneProxy {
                 retry_after,
             } => {
                 return Ok((
-                    IngestionOutcome::Throttled {
+                    IngestionOutcome::RateLimited {
                         rate_limits,
                         retry_after,
                     },
@@ -470,7 +470,7 @@ async fn read_limited_body(
 
 /// Immediately acknowledges the SDK with the configured success status and
 /// an empty or `event_id`-bearing JSON body, attaching rate limit
-/// information when any item was throttled.
+/// information when any item was rate limited.
 async fn acknowledge_ingestion(
     session: &mut Session,
     status: u16,
@@ -499,15 +499,15 @@ async fn acknowledge_ingestion(
         .await
 }
 
-/// Rejects a fully throttled request with `429 Too Many Requests` and the
+/// Rejects a fully rate-limited request with `429 Too Many Requests` and the
 /// `X-Sentry-Rate-Limits` / `Retry-After` headers.
-async fn respond_throttled(
+async fn respond_rate_limited(
     session: &mut Session,
     rate_limits: &str,
     retry_after: u64,
 ) -> Result<()> {
     let mut response = ResponseHeader::build(429, Some(2))
-        .or_err(InternalError, "failed to build the throttled response")?;
+        .or_err(InternalError, "failed to build the rate limited response")?;
     response
         .insert_header("X-Sentry-Rate-Limits", rate_limits)
         .or_err(InternalError, "failed to set the rate limits header")?;

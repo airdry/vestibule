@@ -33,6 +33,7 @@ _Avoid_: event type, kind, metric type
 **Rate Limit Rule**:
 A configured throughput constraint (`rate` and `burst`) scoped by `project_id`, `environment`, and Item Category, matched from most specific to global defaults.
 _Avoid_: quota, policy, throttle
+_Exception_: the Prometheus label value `action="throttled"` on `vestibule_ingest_items_total` keeps the avoided word deliberately — it is a spec-visible metric label (`vestibule_ingest_items_total{project_id,environment,category,action}`), and renaming it would silently break operator dashboards. Internal identifiers use "rate limited" instead.
 
 **Ingestion Queue**:
 The durable, disk-backed store-and-forward queue that holds accepted telemetry between HTTP ingestion and asynchronous batched delivery to Upstream.

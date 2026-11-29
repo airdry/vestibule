@@ -136,15 +136,15 @@ fn sentry_key_from_query(query: &str) -> Option<&str> {
 pub enum IngestionOutcome {
     /// The payload was durably appended to the `Ingestion Queue`; carries
     /// the envelope header's `event_id` when one was parsed and the
-    /// `X-Sentry-Rate-Limits` value when any item was throttled.
+    /// `X-Sentry-Rate-Limits` value when any item was rate limited.
     Accepted {
         event_id: Option<String>,
         rate_limits: Option<String>,
     },
     /// The payload exceeded a configured size limit.
     PayloadTooLarge,
-    /// Every item was throttled; nothing was written to the queue.
-    Throttled {
+    /// Every item was rate limited; nothing was written to the queue.
+    RateLimited {
         /// Value for the `X-Sentry-Rate-Limits` response header.
         rate_limits: String,
         /// Value for the `Retry-After` response header (seconds).
@@ -157,10 +157,10 @@ pub enum IngestionOutcome {
 pub enum RateLimitDecision {
     /// Every item passed (or the payload failed to parse: fail open).
     Allowed,
-    /// Some items were throttled; carries the rebuilt envelope bytes with
+    /// Some items were rate limited; carries the rebuilt envelope bytes with
     /// only the allowed items.
     PartiallyDenied { body: Vec<u8>, rate_limits: String },
-    /// Every item was throttled.
+    /// Every item was rate limited.
     FullyDenied {
         rate_limits: String,
         retry_after: u64,
@@ -253,6 +253,9 @@ impl IngestionPipeline {
                     &item.environment,
                 ),
                 item.category.as_str(),
+                // The label value stays "throttled" on purpose: it is a
+                // spec-visible metric label (see the GLOSSARY exception
+                // next to the Rate Limit Rule *Avoid* entry).
                 if item.allowed {
                     "accepted"
                 } else {
@@ -348,7 +351,7 @@ pub fn evaluate_detailed(
 }
 
 /// Checks one item against its resolved `Rate Limit Rule`, recording it in
-/// `denials` when throttled. Returns whether the item passed.
+/// `denials` when rate limited. Returns whether the item passed.
 fn check_item(
     rate_limiter: &RateLimiter,
     settings: &RateLimitSettings,
@@ -365,7 +368,7 @@ fn check_item(
         rule,
     }) {
         Decision::Allowed => true,
-        Decision::Throttled { retry_after_secs } => {
+        Decision::RateLimited { retry_after_secs } => {
             denials.record(category, project, retry_after_secs);
             false
         }
@@ -382,7 +385,7 @@ pub(crate) fn strip_content_encoding(auth: &str) -> String {
     metadata.encode()
 }
 
-/// Collects throttled items into `X-Sentry-Rate-Limits` header entries.
+/// Collects rate-limited items into `X-Sentry-Rate-Limits` header entries.
 #[derive(Default)]
 struct Denials {
     /// `(category, project scope)` → the largest `retry_after` seen.
@@ -705,7 +708,7 @@ mod tests {
         };
         assert_eq!(rate_limits, "1:transaction:42");
         // The rebuilt envelope keeps the header line, the event item and the
-        // first transaction item, dropping the throttled second transaction.
+        // first transaction item, dropping the rate-limited second transaction.
         let expected = b"{}\n{\"type\":\"event\",\"length\":2}\n{}\n{\"type\":\"transaction\",\"length\":2}\n{}\n";
         assert_eq!(body, expected);
     }
