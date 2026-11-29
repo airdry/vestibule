@@ -134,7 +134,6 @@ impl DeliveryPool {
             policy: self.policy.clone(),
             health: Arc::clone(&self.health),
             metrics: Arc::clone(&self.metrics),
-            wal: Arc::clone(&self.wal),
         });
         let mut spawned_workers = 0;
 
@@ -490,7 +489,6 @@ struct WorkerContext {
     policy: RetryPolicy,
     health: Arc<UpstreamHealthTracker>,
     metrics: Arc<Metrics>,
-    wal: Arc<Mutex<Wal>>,
 }
 
 async fn run_worker(

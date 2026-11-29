@@ -11,10 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Deserializer};
-use url::Url;
-
-/// Lock-free shared snapshot store of the hot-reloadable
 
 /// Lock-free shared snapshot store of the hot-reloadable
 /// [`RuntimeSettings`]: hot-path handlers load a consistent snapshot with
