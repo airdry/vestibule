@@ -34,22 +34,30 @@ pub enum LogLevel {
     Error,
 }
 
+/// An unknown structured log level name.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown log level '{value}' (expected one of trace, debug, info, warn, error)")]
+pub struct LogLevelError {
+    value: String,
+}
+
 impl LogLevel {
     /// Parses a log level name (case-insensitive).
     ///
     /// # Errors
     ///
-    /// Returns `Err` naming the offending value for unknown levels.
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    /// Returns [`LogLevelError`] naming the offending value for unknown
+    /// levels.
+    pub fn parse(raw: &str) -> Result<Self, LogLevelError> {
         match raw.to_ascii_lowercase().as_str() {
             "trace" => Ok(Self::Trace),
             "debug" => Ok(Self::Debug),
             "info" => Ok(Self::Info),
             "warn" | "warning" => Ok(Self::Warn),
             "error" => Ok(Self::Error),
-            _ => Err(format!(
-                "unknown log level '{raw}' (expected one of trace, debug, info, warn, error)"
-            )),
+            _ => Err(LogLevelError {
+                value: raw.to_string(),
+            }),
         }
     }
 }
@@ -125,7 +133,7 @@ pub struct BatchSettings {
     pub flush_interval: Duration,
     /// Number of concurrent delivery workers.
     pub workers: usize,
-    /// Drain throttle: upper bound on outbound requests per second
+    /// Drain rate limit: upper bound on outbound requests per second
     /// towards the `Upstream`.
     pub max_requests_per_sec: f64,
 }
@@ -684,9 +692,18 @@ impl Config {
     }
 }
 
-fn parse_socket_addr(raw: &str) -> Result<SocketAddr, String> {
+/// A `server.*_addr` value that is not a valid `ip:port` socket address.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid socket address '{value}' (expected \"ip:port\")")]
+struct SocketAddrError {
+    value: String,
+}
+
+fn parse_socket_addr(raw: &str) -> Result<SocketAddr, SocketAddrError> {
     raw.parse()
-        .map_err(|_| format!("invalid socket address '{raw}' (expected \"ip:port\")"))
+        .map_err(|_| SocketAddrError {
+            value: raw.to_string(),
+        })
 }
 
 fn required_field<'a>(
@@ -830,25 +847,47 @@ fn parse_duration_str(raw: &str) -> Option<Duration> {
     Some(Duration::from_millis(millis))
 }
 
+/// An `upstream.url` value that is not a usable HTTP(S) upstream target.
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamUrlError {
+    #[error("failed to parse '{raw}' as a URL: {source}")]
+    Parse {
+        raw: String,
+        #[source]
+        source: url::ParseError,
+    },
+    #[error("unsupported scheme '{scheme}' (only http and https are supported)")]
+    UnsupportedScheme { scheme: String },
+    #[error("failed to parse '{raw}' as a URL: missing host")]
+    MissingHost { raw: String },
+    #[error("failed to parse '{raw}' as a URL: missing port")]
+    MissingPort { raw: String },
+}
+
 impl UpstreamTarget {
-    fn from_url(raw: &str) -> Result<Self, String> {
-        let url = Url::parse(raw)
-            .map_err(|source| format!("failed to parse '{raw}' as a URL: {source}"))?;
+    fn from_url(raw: &str) -> Result<Self, UpstreamUrlError> {
+        let url = Url::parse(raw).map_err(|source| UpstreamUrlError::Parse {
+            raw: raw.to_string(),
+            source,
+        })?;
 
         if url.scheme() != "http" && url.scheme() != "https" {
-            return Err(format!(
-                "unsupported scheme '{}' (only http and https are supported)",
-                url.scheme()
-            ));
+            return Err(UpstreamUrlError::UnsupportedScheme {
+                scheme: url.scheme().to_string(),
+            });
         }
         let host = url
             .host_str()
-            .ok_or_else(|| format!("failed to parse '{raw}' as a URL: missing host"))?
+            .ok_or_else(|| UpstreamUrlError::MissingHost {
+                raw: raw.to_string(),
+            })?
             .to_string();
 
         let port = url
             .port_or_known_default()
-            .ok_or_else(|| format!("failed to parse '{raw}' as a URL: missing port"))?;
+            .ok_or_else(|| UpstreamUrlError::MissingPort {
+                raw: raw.to_string(),
+            })?;
 
         let path_prefix = match url.path() {
             "" | "/" => String::new(),

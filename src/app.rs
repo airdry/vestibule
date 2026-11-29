@@ -18,8 +18,8 @@ use pingora::server::configuration::ServerConf;
 use crate::admin_plane::{AdminPlane, StatusReport};
 use crate::config::{Config, FsyncMode, shared_settings};
 use crate::data_plane::DataPlaneProxy;
-use crate::delivery::{DeliveryPool, RetryPolicy};
-use crate::health::{HealthProber, UpstreamHealthTracker};
+use crate::delivery::{DeliveryPool, DeliveryPoolError, RetryPolicy};
+use crate::health::{HealthProber, HealthProberError, UpstreamHealthTracker};
 use crate::ingestion::IngestionPipeline;
 use crate::wal::lock_wal;
 use crate::logging;
@@ -28,7 +28,7 @@ use crate::rate_limit::RateLimiter;
 use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
 use crate::shutdown::{ShutdownFlag, WalFlusher};
 use crate::clock::SystemClock;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalError};
 
 /// Pingora's grace period: an uninterruptible sleep that keeps the
 /// runtimes alive after the shutdown broadcast. It must outlast the whole
@@ -43,10 +43,12 @@ const GRACE_PERIOD_SECONDS: u64 = 60 * 60;
 /// Errors while assembling or starting the server.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("failed to initialize the pingora server: {message}")]
-    ServerInit { message: String },
-    #[error("failed to open the ingestion queue: {message}")]
-    QueueInit { message: String },
+    #[error("failed to build the health prober: {0}")]
+    ProberInit(#[from] HealthProberError),
+    #[error("failed to build the delivery worker pool: {0}")]
+    DeliveryInit(#[from] DeliveryPoolError),
+    #[error("failed to open the ingestion queue: {0}")]
+    QueueInit(#[from] WalError),
 }
 
 /// Runs the service on both planes until the process exits.
@@ -71,12 +73,8 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     );
     server.bootstrap();
 
-    let wal =
-        Wal::open(&config.queue.dir, &config.queue, Arc::new(SystemClock)).map_err(|error| {
-            AppError::QueueInit {
-                message: error.to_string(),
-            }
-        })?;
+    let wal = Wal::open(&config.queue.dir, &config.queue, Arc::new(SystemClock))
+        .map_err(AppError::QueueInit)?;
     let wal = Arc::new(Mutex::new(wal));
 
     // The shared hot-reloadable settings snapshot, swapped by the reload
@@ -132,7 +130,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
         Arc::clone(&shared),
         Arc::clone(&health_tracker),
     )
-    .map_err(|message| AppError::ServerInit { message })?;
+    .map_err(AppError::ProberInit)?;
     server.add_service(background_service("Health Prober", prober));
 
     let delivery_worker = DeliveryPool::new(
@@ -143,7 +141,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
         health_tracker,
         Arc::clone(&metrics),
     )
-    .map_err(|message| AppError::ServerInit { message })?;
+    .map_err(AppError::DeliveryInit)?;
     server.add_service(background_service("Delivery Worker", delivery_worker));
 
     if config.queue.fsync_mode == FsyncMode::Periodic {

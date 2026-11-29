@@ -63,12 +63,19 @@ enum Decision {
     Commit,
     /// Transient failure (5xx, network error): try again later.
     Retry,
-    /// `429 Throttled`: pause for the given duration.
-    Throttle(Duration),
+    /// `429 Too Many Requests`: pause for the given duration.
+    Pause(Duration),
+}
+
+/// Errors surfaced when assembling the delivery worker pool.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryPoolError {
+    #[error("failed to build the delivery client: {0}")]
+    ClientBuild(#[source] reqwest::Error),
 }
 
 /// Forwards `Ingestion Queue` records to the `Upstream` through a bounded
-/// worker pool with a shared drain-rate throttle. Batch and queue-TTL
+/// worker pool with a shared drain-rate limit. Batch and queue-TTL
 /// settings are read from the shared runtime settings snapshot on every
 /// dispatch cycle, so hot-reloads apply without restarting the pool.
 pub struct DeliveryPool {
@@ -95,11 +102,11 @@ impl DeliveryPool {
         settings: SharedSettings,
         health: Arc<UpstreamHealthTracker>,
         metrics: Arc<Metrics>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DeliveryPoolError> {
         let client = reqwest::Client::builder()
             .timeout(upstream.timeout)
             .build()
-            .map_err(|error| format!("failed to build the delivery client: {error}"))?;
+            .map_err(DeliveryPoolError::ClientBuild)?;
         Ok(Self {
             wal,
             client,
@@ -514,7 +521,7 @@ async fn run_worker(
                     }
                     backoff = (backoff * 2).min(context.policy.max_backoff);
                 }
-                Decision::Throttle(pause) => {
+                Decision::Pause(pause) => {
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = tokio::time::sleep(pause) => {}
@@ -682,7 +689,7 @@ fn classify_response(
         200..=299 => Decision::Commit,
         429 => {
             let pause = parse_retry_after(retry_after, cap).unwrap_or(default_throttle);
-            Decision::Throttle(pause)
+            Decision::Pause(pause)
         }
         400..=499 => {
             crate::log_warn!(
@@ -707,7 +714,7 @@ mod tests {
 
     #[test]
     fn classifies_response_statuses() {
-        use Decision::{Commit, Retry, Throttle};
+        use Decision::{Commit, Pause, Retry};
 
         let default_backoff = Duration::from_secs(1);
         let cap = Duration::from_secs(300);
@@ -726,9 +733,9 @@ mod tests {
         assert_eq!(classify(401, None), Commit);
         assert_eq!(classify(500, None), Retry);
         assert_eq!(classify(503, None), Retry);
-        assert_eq!(classify(429, Some("2")), Throttle(Duration::from_secs(2)));
+        assert_eq!(classify(429, Some("2")), Pause(Duration::from_secs(2)));
         // Without Retry-After the default throttle applies.
-        assert_eq!(classify(429, None), Throttle(default_backoff));
+        assert_eq!(classify(429, None), Pause(default_backoff));
     }
 
     #[test]
