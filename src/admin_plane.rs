@@ -339,6 +339,7 @@ mod tests {
             overflow_policy: crate::config::OverflowPolicy::DropOldest,
             fsync_mode: crate::config::FsyncMode::EveryWrite,
             fsync_interval: Duration::from_millis(200),
+            max_frame_bytes: 64 * 1024,
         };
         let wal = Wal::open(dir.path(), &settings, Arc::new(SystemClock)).expect("open wal");
         std::fs::remove_dir_all(dir.path()).expect("remove queue dir");

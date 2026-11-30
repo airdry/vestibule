@@ -144,7 +144,7 @@ impl Config {
         upstream.healthcheck = Self::healthcheck_from_raw(raw_healthcheck, path)?;
 
         let ingest = Self::ingest_from_raw(raw.ingest, path)?;
-        let queue = Self::queue_from_raw(raw.queue, path)?;
+        let queue = Self::queue_from_raw(raw.queue, ingest.max_compressed_body_bytes, path)?;
         let rate_limits = Self::rate_limits_from_raw(raw.rate_limits, path)?;
         let batch = Self::batch_from_raw(raw.batch, path)?;
         let observability = Self::observability_from_raw(raw.observability, path)?;
@@ -324,7 +324,11 @@ impl Config {
         })
     }
 
-    fn queue_from_raw(raw: Option<RawQueue>, path: &str) -> Result<QueueSettings, ConfigError> {
+    fn queue_from_raw(
+        raw: Option<RawQueue>,
+        max_compressed_body_bytes: u64,
+        path: &str,
+    ) -> Result<QueueSettings, ConfigError> {
         let raw = raw.unwrap_or_default();
 
         let dir = raw.dir.unwrap_or_else(|| DEFAULT_QUEUE_DIR.to_string());
@@ -386,6 +390,11 @@ impl Config {
             overflow_policy,
             fsync_mode,
             fsync_interval,
+            // Derived, not configured: every queued body is bounded by the
+            // compressed body limit (enforced before queueing, fail-open
+            // path included), so no legitimate frame exceeds the limit plus
+            // metadata headroom.
+            max_frame_bytes: max_compressed_body_bytes + FRAME_METADATA_HEADROOM_BYTES,
         })
     }
 

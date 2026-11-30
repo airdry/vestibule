@@ -107,6 +107,11 @@ pub struct QueueSettings {
     pub fsync_mode: FsyncMode,
     /// fsync period for `FsyncMode::Periodic`.
     pub fsync_interval: Duration,
+    /// Upper bound on one encoded WAL frame, derived from the ingest body
+    /// limit plus metadata headroom (not YAML-configurable). The frame
+    /// scanner uses it to reject a corrupted length prefix without
+    /// allocating the declared size.
+    pub max_frame_bytes: u64,
 }
 
 /// What to do when the `Ingestion Queue` exceeds `max_bytes`.
@@ -129,6 +134,12 @@ pub enum FsyncMode {
 }
 
 pub(super) const DEFAULT_QUEUE_DIR: &str = "queue";
+
+/// Metadata headroom added to the ingest body limit when deriving the WAL
+/// frame-size cap: the 8-byte frame header plus the route and auth strings
+/// of one record. Generous by design — the cap only has to sit above every
+/// legitimate frame, not be tight.
+pub(super) const FRAME_METADATA_HEADROOM_BYTES: u64 = 1024;
 
 pub(super) const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -144,6 +144,10 @@ pub struct Wal {
     segment_size_bytes: u64,
     max_age: Duration,
     fsync_mode: FsyncMode,
+    /// Upper bound on one encoded frame (derived from the ingest body
+    /// limit); the frame scanner rejects longer declared lengths without
+    /// allocating them.
+    max_frame_bytes: u64,
     clock: Arc<dyn Clock>,
     active_segment_id: u64,
     active_file: Box<dyn SegmentWriter>,
@@ -182,7 +186,8 @@ impl Wal {
             .len();
 
         let checkpoint = read_checkpoint(dir)?;
-        let (scan_pos, truncated, corrupt_drops) = recover(dir, checkpoint, &segment_ids)?;
+        let (scan_pos, truncated, corrupt_drops) =
+            recover(dir, checkpoint, &segment_ids, settings.max_frame_bytes)?;
         let checkpoint = checkpoint.unwrap_or_default();
 
         let wal = Self {
@@ -191,6 +196,7 @@ impl Wal {
             segment_size_bytes: settings.segment_size_bytes,
             max_age: settings.max_age,
             fsync_mode: settings.fsync_mode,
+            max_frame_bytes: settings.max_frame_bytes,
             clock,
             active_segment_id,
             active_file,
@@ -277,7 +283,11 @@ impl Wal {
             };
 
             let mut file = open_segment_file(&self.dir, segment_id)?;
-            match read_frame_at(&mut file, offset) {
+            let size = file
+                .metadata()
+                .map_err(|source| WalError::io("read segment metadata", source))?
+                .len();
+            match read_frame_at(&mut file, offset, size, self.max_frame_bytes) {
                 Ok(Some(frame)) => {
                     let frame_end = offset + frame.len as u64;
                     if self
@@ -409,8 +419,12 @@ impl Wal {
             };
             // Same corruption policy as the delivery scan: skip fully
             // present but wrong frames, stop at a torn tail.
+            let size = file
+                .metadata()
+                .map_err(|source| WalError::io("read segment metadata", source))?
+                .len();
             loop {
-                match read_frame_at(&mut file, offset) {
+                match read_frame_at(&mut file, offset, size, self.max_frame_bytes) {
                     Ok(Some(frame)) => {
                         pending_bytes += frame.len as u64;
                         pending_items += 1;
@@ -458,7 +472,7 @@ impl Wal {
             };
 
             let size = file_size(&segment_path(&self.dir, oldest))?;
-            self.dropped.evicted += count_segment_records(&self.dir, oldest)?;
+            self.dropped.evicted += count_segment_records(&self.dir, oldest, self.max_frame_bytes)?;
             fs::remove_file(segment_path(&self.dir, oldest))
                 .map_err(|source| WalError::io("evict overflowed segment", source))?;
             self.total_size -= size;
@@ -498,12 +512,20 @@ fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
 /// drop accounting). Corrupt frames are skipped without counting: they were
 /// already counted as `corrupt` drops when the scan reached them, and the
 /// eviction must not count them twice.
-fn count_segment_records(dir: &Path, segment_id: u64) -> Result<u64, WalError> {
+fn count_segment_records(
+    dir: &Path,
+    segment_id: u64,
+    max_frame_bytes: u64,
+) -> Result<u64, WalError> {
     let mut file = open_segment_file(dir, segment_id)?;
+    let size = file
+        .metadata()
+        .map_err(|source| WalError::io("read segment metadata", source))?
+        .len();
     let mut records = 0;
     let mut offset = 0;
     loop {
-        match read_frame_at(&mut file, offset) {
+        match read_frame_at(&mut file, offset, size, max_frame_bytes) {
             Ok(Some(frame)) => {
                 records += 1;
                 offset += frame.len as u64;
@@ -606,6 +628,7 @@ fn recover(
     dir: &Path,
     checkpoint: Option<Position>,
     segment_ids: &[u64],
+    max_frame_bytes: u64,
 ) -> Result<(Position, Option<u64>, u64), WalError> {
     let Some(from) = checkpoint else {
         let start = Position {
@@ -645,7 +668,7 @@ fn recover(
             .map_err(|source| WalError::io("open segment for recovery", source))?;
         let mut offset = start_offset;
         while offset < size {
-            match read_frame_at(&mut file, offset) {
+            match read_frame_at(&mut file, offset, size, max_frame_bytes) {
                 Ok(Some(frame)) => offset += frame.len as u64,
                 Ok(None) => break,
                 Err(FrameError::Corrupt { span }) => {
@@ -679,15 +702,27 @@ fn recover(
 }
 
 /// Removes `span` bytes at `offset` by shifting the rest of the file left
-/// and truncating the end.
+/// and truncating the end. The tail is moved in fixed-size chunks so a
+/// large segment never sits in memory at once.
 fn excise_bytes(mut file: &mut File, offset: u64, span: u64, size: u64) -> Result<(), WalError> {
+    const CHUNK_BYTES: u64 = 64 * 1024;
     let io = |source: std::io::Error| WalError::io("excise corrupt frame", source);
-    let remaining = (size - offset - span) as usize;
-    file.seek(SeekFrom::Start(offset + span)).map_err(io)?;
-    let mut tail = vec![0_u8; remaining];
-    file.read_exact(&mut tail).map_err(io)?;
-    file.seek(SeekFrom::Start(offset)).map_err(io)?;
-    Write::write_all(&mut file, &tail).map_err(io)?;
+    let mut source = offset + span;
+    let mut target = offset;
+    let mut remaining = size - source;
+    let mut buffer = vec![0_u8; CHUNK_BYTES as usize];
+    while remaining > 0 {
+        let chunk = remaining.min(CHUNK_BYTES) as usize;
+        // The source always lies ahead of the target, so reading a chunk
+        // before overwriting its destination never clobbers unread bytes.
+        file.seek(SeekFrom::Start(source)).map_err(io)?;
+        file.read_exact(&mut buffer[..chunk]).map_err(io)?;
+        file.seek(SeekFrom::Start(target)).map_err(io)?;
+        Write::write_all(&mut file, &buffer[..chunk]).map_err(io)?;
+        source += chunk as u64;
+        target += chunk as u64;
+        remaining -= chunk as u64;
+    }
     file.set_len(size - span).map_err(io)
 }
 
@@ -708,7 +743,15 @@ enum FrameError {
 }
 
 /// Reads the frame starting at `offset`; `Ok(None)` means clean EOF.
-fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameError> {
+/// `size` is the segment's file size and `max_frame_bytes` the derived
+/// frame cap: both let the declared length be classified before anything
+/// is allocated from it.
+fn read_frame_at(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+    max_frame_bytes: u64,
+) -> Result<Option<Frame>, FrameError> {
     if file
         .seek(SeekFrom::Start(offset))
         .map_err(|_| FrameError::Incomplete)?
@@ -728,6 +771,26 @@ fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameErr
     let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
     let data_len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
     let stored_crc = u32::from_le_bytes([c0, c1, c2, c3]);
+
+    // The length prefix is untrusted input (ticket 24 made bad frames
+    // skippable, so a corrupted length reaches every scan path): classify
+    // it before allocating anything from it.
+    let frame_len = 8_u64.saturating_add(data_len as u64);
+    if offset.saturating_add(frame_len) > size {
+        // The frame claims more bytes than the file holds: indistinguishable
+        // from a torn write, so it is a torn tail — never a valid frame.
+        return Err(FrameError::Incomplete);
+    }
+    if frame_len > max_frame_bytes {
+        // No legitimate frame exceeds the derived cap (the ingest body
+        // limit plus metadata headroom), so the length prefix is corrupt.
+        // Skip by the declared span — bounded by the file size, checked
+        // above — without allocating it. A corrupted length can still
+        // cascade skips: a bounded, fail-open best effort (see ticket 24).
+        return Err(FrameError::Corrupt {
+            span: frame_len as usize,
+        });
+    }
 
     let mut data = vec![0_u8; data_len];
     match read_exact(file, &mut data) {
@@ -860,6 +923,7 @@ mod tests {
             overflow_policy: crate::config::OverflowPolicy::DropOldest,
             fsync_mode: crate::config::FsyncMode::EveryWrite,
             fsync_interval: std::time::Duration::from_millis(200),
+            max_frame_bytes: 64 * 1024,
         }
     }
 
@@ -1222,10 +1286,11 @@ mod tests {
     fn corrupt_last_byte_of_frame(dir: &Path, segment_id: u64, frame_index: usize) {
         let path = segment_path(dir, segment_id);
         let mut file = std::fs::File::open(&path).expect("open segment to corrupt a frame");
+        let size = file.metadata().expect("segment metadata").len();
         let mut offset = 0usize;
         let mut span = 0usize;
         for index in 0..=frame_index {
-            let frame = read_frame_at(&mut file, offset as u64)
+            let frame = read_frame_at(&mut file, offset as u64, size, u64::MAX)
                 .expect("read frame while locating the corruption target")
                 .expect("frame exists");
             span = frame.len;
@@ -1236,6 +1301,121 @@ mod tests {
         let mut bytes = std::fs::read(&path).expect("read segment bytes");
         bytes[offset + span - 1] ^= 0xff;
         std::fs::write(&path, bytes).expect("write corrupted segment");
+    }
+
+    /// Overwrites the 4-byte length prefix of the `frame_index`-th frame
+    /// (0-based) of the segment with `value`, simulating a corrupted length
+    /// field (the frame header itself stays readable).
+    fn overwrite_length_prefix(dir: &Path, segment_id: u64, frame_index: usize, value: u32) {
+        let path = segment_path(dir, segment_id);
+        let mut file = std::fs::File::open(&path).expect("open segment to corrupt a length");
+        let size = file.metadata().expect("segment metadata").len();
+        let mut offset = 0usize;
+        for index in 0..=frame_index {
+            let frame = read_frame_at(&mut file, offset as u64, size, u64::MAX)
+                .expect("read frame while locating the corruption target")
+                .expect("frame exists");
+            if index < frame_index {
+                offset += frame.len;
+            }
+        }
+        let mut bytes = std::fs::read(&path).expect("read segment bytes");
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(&path, bytes).expect("write corrupted segment");
+    }
+
+    #[test]
+    fn a_length_prefix_running_past_the_file_is_a_torn_tail() {
+        let dir = tempdir();
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("open wal");
+        append_record(&mut wal, 1);
+        append_record(&mut wal, 2);
+        append_record(&mut wal, 3);
+        drop(wal);
+
+        // The length prefix now claims ~4 GiB while the segment holds three
+        // small frames: the frame must be classified as a torn tail from the
+        // header alone, without allocating the declared length.
+        overwrite_length_prefix(&dir, 1, 1, u32::MAX);
+
+        // Recovery truncates the torn tail: record 1 survives, records 2
+        // and 3 are gone (torn tails are not counted as drops, matching the
+        // existing tail-truncation policy).
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("reopen wal");
+        let first = wal.next_record().expect("read").expect("record 1");
+        assert_eq!(first.record.body, record_body(1));
+        wal.commit(first.position).expect("commit");
+        assert!(
+            wal.next_record().expect("read").is_none(),
+            "the torn tail must end the segment"
+        );
+        assert_eq!(wal.drops().corrupt, 0, "a torn tail is not a corrupt frame");
+        let utilization = wal.utilization().expect("read queue utilization");
+        assert_eq!(utilization.pending_items, 0);
+    }
+
+    #[test]
+    fn a_length_above_the_cap_is_corrupt_without_allocating_and_skips_to_the_next_frame() {
+        let dir = tempdir();
+        let mut settings = test_settings(&dir);
+        // A cap far below the frame size would make every frame corrupt;
+        // 64 bytes sits above one 52-byte frame and below the crafted span.
+        settings.max_frame_bytes = 64;
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("open wal");
+        for index in 1..=5 {
+            append_record(&mut wal, index);
+        }
+        drop(wal);
+
+        // The crafted length (96) fits inside the file (span 104 = exactly
+        // two frames) but exceeds the 64-byte cap: classified as corrupt
+        // from the header alone, skipped by its declared span, and the scan
+        // resumes on a real frame boundary.
+        overwrite_length_prefix(&dir, 1, 0, 96);
+
+        let mut wal = Wal::open(&dir, &settings, MockClock::new(1_000)).expect("reopen wal");
+        assert_eq!(
+            wal.drops().corrupt,
+            1,
+            "the over-cap frame counts as one corrupt drop"
+        );
+        for index in 3..=5 {
+            let pending = wal.next_record().expect("read").expect("record");
+            assert_eq!(pending.record.body, record_body(index));
+            wal.commit(pending.position).expect("commit");
+        }
+        assert!(wal.next_record().expect("read").is_none());
+    }
+
+    #[test]
+    fn excision_shifts_a_larger_than_chunk_tail_in_chunks() {
+        let dir = tempdir();
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("open wal");
+        // ~104 KiB of frames: the tail behind the excised frame spans more
+        // than one 64 KiB chunk.
+        for index in 1..=2000 {
+            append_record(&mut wal, index);
+        }
+        drop(wal);
+
+        corrupt_last_byte_of_frame(&dir, 1, 0);
+
+        let mut wal =
+            Wal::open(&dir, &test_settings(&dir), MockClock::new(1_000)).expect("reopen wal");
+        assert_eq!(
+            wal.drops().corrupt,
+            1,
+            "the corrupt frame is excised and counted"
+        );
+        for index in 2..=2000 {
+            let pending = wal.next_record().expect("read").expect("record");
+            assert_eq!(pending.record.body, record_body(index));
+            wal.commit(pending.position).expect("commit");
+        }
+        assert!(wal.next_record().expect("read").is_none());
     }
 
     #[test]
@@ -1390,6 +1570,7 @@ mod tests {
             segment_size_bytes: settings.segment_size_bytes,
             max_age: settings.max_age,
             fsync_mode: settings.fsync_mode,
+            max_frame_bytes: settings.max_frame_bytes,
             clock,
             active_segment_id: 1,
             active_file: writer,

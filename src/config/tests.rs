@@ -45,6 +45,28 @@ fn parses_ingest_and_queue_settings() {
     assert_eq!(config.queue.fsync_interval, Duration::from_millis(50));
 }
 
+/// The WAL frame-size cap is derived, not configured: no legitimate frame
+/// can exceed the compressed body limit plus metadata headroom, so a
+/// corrupted length prefix above the cap is rejected without allocating.
+#[test]
+fn derives_the_wal_frame_cap_from_the_body_limit() {
+    let config = Config::from_str(&base_yaml(), "<test config>").unwrap();
+    assert_eq!(
+        config.queue.max_frame_bytes,
+        config.ingest.max_compressed_body_bytes + 1024,
+        "the cap is the body limit plus metadata headroom"
+    );
+
+    let yaml = format!(
+        "{}\
+             ingest:\n\
+             \x20 max_compressed_body_bytes: 2048\n",
+        base_yaml()
+    );
+    let config = Config::from_str(&yaml, "<test config>").unwrap();
+    assert_eq!(config.queue.max_frame_bytes, 2048 + 1024);
+}
+
 #[test]
 fn applies_default_ingest_and_queue_settings() {
     let config = Config::from_str(&base_yaml(), "<test config>").unwrap();
