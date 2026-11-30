@@ -13,14 +13,16 @@ server:
   shutdown_timeout: "30s"
 
 upstream:
-  # The sample stack does not run Sentry itself. Point this at your
-  # self-hosted Sentry/Relay on the same Compose network, or run a capture
-  # server with the network alias "upstream". While it is unavailable,
-  # vestibule still accepts telemetry into the durable queue.
-  url: "http://upstream:9000"
+  # The sample stack's Upstream is the nginx service (see nginx.conf): the
+  # official self-hosted Sentry nginx configuration with test-only stub
+  # success responses, so the delivery path apps -> vestibule -> nginx can
+  # be observed without a real Sentry/Relay.
+  url: "http://nginx:8080"
   timeout: "10s"
   healthcheck:
-    path: "/"
+    # Dedicated healthcheck endpoint answered by nginx with 200; it is an
+    # exact-match location, excluded from the ingestion route patterns.
+    path: "/upstream-healthcheck"
     expected_statuses:
       - 200
     interval: "5s"

@@ -41,12 +41,62 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    # The Upstream is the nginx service below; wait until its healthcheck
+    # answers so vestibule's active probes see a Healthy upstream right away.
+    depends_on:
+      nginx:
+        condition: service_healthy
     ports:
       - "${VESTIBULE_DATA_PORT:-8080}:8080"
       - "${VESTIBULE_ADMIN_PORT:-8081}:8081"
     volumes:
       - ./vestibule.yaml:/etc/vestibule/config.yaml:ro
       - vestibule-queue:/var/lib/vestibule/queue
+
+  # The sample stack's Upstream: the official self-hosted Sentry nginx
+  # configuration (see nginx.conf) with test-only stub success responses —
+  # there is no real Relay/Sentry in the sample stack.
+  nginx:
+    image: nginx:stable
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Runs as the image's non-root nginx user: with cap_drop: ALL a root
+    # master could neither setuid to the worker user nor bind port 80, so
+    # nginx.conf listens on 8080 instead.
+    user: "101:101"
+    # DEVIATION from the sample-app hardening anchor: the official image's
+    # docker-entrypoint.sh rewrites /etc/nginx/conf.d/default.conf, which is
+    # impossible on a read-only root filesystem, so the entrypoint scripts
+    # are skipped and nginx is exec'd directly.
+    entrypoint: ["nginx"]
+    command: ["-g", "daemon off;"]
+    read_only: true
+    tmpfs:
+      - /tmp
+      # uid/gid match the non-root nginx user the container runs as.
+      - /var/cache/nginx:uid=101,gid=101
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      # The nginx image ships neither curl nor wget; probe the healthcheck
+      # URL with bash's /dev/tcp instead. This is the same endpoint
+      # vestibule.yaml points upstream.healthcheck.path at.
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /upstream-healthcheck HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3",
+        ]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 5s
 
   fastapi:
     <<: *sample-app
