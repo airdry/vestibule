@@ -228,19 +228,20 @@ fn atomic_symlink_swap_triggers_debounced_reload() {
         &queue_dir,
         "ingest:\n  success_status_code: 200\n",
     );
+    // The watcher debounces and reloads without any manual trigger. The
+    // wait is baseline-relative, not `== 1`: under load the backend may
+    // deliver one swap's events in two waves more than one debounce window
+    // apart, which legitimately reloads twice (idempotent) and would make
+    // an exact-count wait hang forever.
+    let reloads_before_swap = reloads_count(&app.admin_url);
     mount.swap(&swapped);
-
-    // The watcher debounces and reloads without any manual trigger.
-    support::wait_until(|| {
-        status_document(&app.admin_url)["config"]["reloads"].as_u64() == Some(1)
-    });
+    support::wait_until(|| reloads_count(&app.admin_url) > reloads_before_swap);
     assert_eq!(store_event(&app, "42").status().as_u16(), 200);
 
     // A second swap reloads again: every atomic swap is picked up.
+    let reloads_before_swap = reloads_count(&app.admin_url);
     mount.swap(&swapped);
-    support::wait_until(|| {
-        status_document(&app.admin_url)["config"]["reloads"].as_u64() == Some(2)
-    });
+    support::wait_until(|| reloads_count(&app.admin_url) > reloads_before_swap);
 }
 
 #[test]

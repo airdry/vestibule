@@ -182,8 +182,12 @@ impl ConfigWatcher {
         };
 
         loop {
-            // Wait for the first event (or shutdown); then keep extending
-            // the debounce deadline while more events arrive.
+            // Wait for the first event (or shutdown); then drain further
+            // events until a fixed deadline fires. The window is fixed, not
+            // sliding: a busy directory must not be able to postpone a
+            // reload indefinitely. Events arriving in waves more than one
+            // window apart legitimately reload twice — reload is idempotent,
+            // so that is harmless.
             tokio::select! {
                 _ = shutdown.changed() => return,
                 event = events_rx.recv() => {
