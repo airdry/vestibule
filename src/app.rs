@@ -26,7 +26,7 @@ use crate::logging;
 use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
 use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
-use crate::shutdown::{ShutdownFlag, WalFlusher};
+use crate::shutdown::{ProcessExit, ShutdownFlag, WalFlusher};
 use crate::wal::lock_wal;
 use crate::wal::{Wal, WalError};
 
@@ -35,10 +35,27 @@ use crate::wal::{Wal, WalError};
 /// drain (the hot-reloadable `shutdown_timeout` quiesce wait plus the
 /// final sync), so it is a fixed generous ceiling rather than a value
 /// derived from the startup config: a reloaded `shutdown_timeout` can grow
-/// after startup. The `WalFlusher` exits the process itself once the sync
+/// after startup. The `WalFlusher` terminates the process through the
+/// injected [`crate::shutdown::ProcessExit`] once the sync
 /// is done, so the ceiling never delays a quiesced exit; a hung drain is
 /// bounded by the orchestrator's own termination grace period.
 const GRACE_PERIOD_SECONDS: u64 = 60 * 60;
+
+/// The production exit: terminates the OS process immediately, skipping
+/// the destructors of every other service. Deliberate (ticket 23):
+/// Pingora's grace period is an uninterruptible sleep followed by a
+/// runtime teardown that drops async tasks, so exiting right after the
+/// final sync keeps a quiesced process prompt and still exits `0` when
+/// the deadline cut the drain short. Living here keeps the
+/// process-lifetime decision at the composition root.
+#[derive(Debug, Default, Clone, Copy)]
+struct SystemExit;
+
+impl ProcessExit for SystemExit {
+    fn exit(&self, code: i32) {
+        std::process::exit(code);
+    }
+}
 
 /// Errors while assembling or starting the server.
 #[derive(Debug, thiserror::Error)]
@@ -165,7 +182,12 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     ));
     server.add_service(background_service(
         "WAL Flusher",
-        WalFlusher::new(Arc::clone(&wal), shutdown_flag, Arc::clone(&shared)),
+        WalFlusher::new(
+            Arc::clone(&wal),
+            shutdown_flag,
+            Arc::clone(&shared),
+            Arc::new(SystemExit),
+        ),
     ));
 
     server.add_service(data_plane);

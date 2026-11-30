@@ -500,3 +500,73 @@ fn count_segment_records(
     }
     Ok(records)
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Test-only WAL construction shared with other modules' unit tests:
+    //! the segment writer records every `sync_data` call in a shared event
+    //! log, so tests can observe when the `Ingestion Queue` was synced
+    //! relative to other events (e.g. the shutdown exit).
+
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use super::frame::open_segment_file;
+    use super::{Position, QueueDrops, QueueSettings, SegmentWriter, Wal};
+    use crate::clock::Clock;
+
+    /// Opens a fresh single-segment WAL whose active segment pushes `sync`
+    /// into `events` on every `sync_data` call (before the fsync runs).
+    pub(crate) fn open_recording_syncs(
+        dir: &Path,
+        settings: &QueueSettings,
+        clock: Arc<dyn Clock>,
+        events: Arc<Mutex<Vec<String>>>,
+    ) -> Wal {
+        std::fs::create_dir_all(dir).expect("create queue dir");
+        Wal {
+            dir: dir.to_path_buf(),
+            max_bytes: settings.max_bytes,
+            segment_size_bytes: settings.segment_size_bytes,
+            max_age: settings.max_age,
+            fsync_mode: settings.fsync_mode,
+            max_frame_bytes: settings.max_frame_bytes,
+            clock,
+            active_segment_id: 1,
+            active_file: Box::new(RecordingWriter {
+                inner: open_segment_file(dir, 1).expect("open active segment"),
+                events,
+            }),
+            active_size: 0,
+            total_size: 0,
+            checkpoint: Position::default(),
+            scan_pos: Position::default(),
+            dropped: QueueDrops::default(),
+        }
+    }
+
+    struct RecordingWriter {
+        inner: File,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SegmentWriter for RecordingWriter {
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            Write::write_all(&mut self.inner, buf)
+        }
+
+        fn sync_data(&mut self) -> std::io::Result<()> {
+            self.events
+                .lock()
+                .expect("event log poisoned")
+                .push("sync".to_string());
+            self.inner.sync_data()
+        }
+
+        fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+    }
+}
