@@ -29,7 +29,11 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     init: true
-    stop_grace_period: 30s
+    # Must exceed server.shutdown_timeout (30s in vestibule.yaml): on
+    # `docker compose stop` Docker sends SIGTERM, waits this long, then
+    # SIGKILLs. The drain deadline and the final queue fsync must both fit
+    # inside the window, or accepted telemetry can be lost.
+    stop_grace_period: 45s
     security_opt:
       - no-new-privileges:true
     cap_drop:

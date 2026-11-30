@@ -77,6 +77,15 @@ rate_limits:
 
 Every other setting has a default. [`sample-apps/vestibule.yaml`](sample-apps/vestibule.yaml) is a complete example with per-project and per-environment overrides, and [`sample-apps/`](sample-apps/README.md) runs a full local stack (FastAPI, Fastify and Fiber apps reporting through `vestibule`).
 
+### Graceful shutdown and the orchestrator grace period
+
+On `SIGTERM` vestibule flips `/readyz` to `503`, waits up to `server.shutdown_timeout` (default `30s`) for in-flight ingestion requests to finish appending, then flushes and `fsync`s the Ingestion Queue and exits `0`. A quiesced process exits promptly; the timeout only bounds a busy drain.
+
+The orchestrator must let that sequence finish: its termination grace period has to exceed `server.shutdown_timeout` **plus** the final fsync. If it is shorter, the orchestrator's `SIGKILL` can cut the final sync short and lose accepted telemetry.
+
+- **Docker Compose**: set the vestibule service's `stop_grace_period` above `shutdown_timeout` (the sample stack uses `45s` against `30s`).
+- **Kubernetes**: set the pod's `terminationGracePeriodSeconds` above `shutdown_timeout`; the Helm chart defaults to a value above the default `30s`.
+
 ## Documentation
 
 Detailed documentation — every configuration key, rate-limit resolution rules, queue tuning, deployment recipes and troubleshooting — is planned. Until then:

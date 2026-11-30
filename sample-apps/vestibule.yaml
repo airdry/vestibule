@@ -7,6 +7,9 @@
 server:
   data_plane_addr: "0.0.0.0:8080"
   admin_addr: "0.0.0.0:8081"
+  # The drain deadline for SIGTERM. The orchestrator's termination grace
+  # period must exceed this plus the final queue fsync: the sample
+  # compose.yaml gives the vestibule container stop_grace_period: 45s.
   shutdown_timeout: "30s"
 
 upstream:
