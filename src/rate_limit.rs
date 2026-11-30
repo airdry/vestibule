@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::clock::Clock;
 use crate::codec::ItemCategory;
 use crate::config::{RateLimitSettings, Rule, ScopeRules, SharedSettings};
-use crate::wal::Clock;
 
 /// The verdict for one item against its `Rate Limit Rule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub enum Decision {
     Allowed,
     /// The item exceeds its `Rate Limit Rule`; `retry_after_secs` is the
     /// ceiling-integer seconds (minimum 1) until one token refills.
-    Throttled {
+    RateLimited {
         retry_after_secs: u64,
     },
 }
@@ -102,7 +102,7 @@ impl RateLimiter {
             bucket.tokens -= 1.0;
             Decision::Allowed
         } else {
-            Decision::Throttled {
+            Decision::RateLimited {
                 retry_after_secs: retry_after(bucket.tokens, rule),
             }
         }
@@ -190,9 +190,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{CheckItem, Decision, RateLimiter, resolve_rule};
+    use crate::clock::Clock;
     use crate::codec::ItemCategory;
     use crate::config::{Config, RateLimitSettings, Rule, ScopeRules, shared_settings};
-    use crate::wal::Clock;
 
     fn rule(rate: f64, burst: u32) -> Option<Rule> {
         Some(Rule { rate, burst })
@@ -235,7 +235,7 @@ mod tests {
         // Bucket exhausted: needs ~1s for one token at 1 RPS.
         assert_eq!(
             limiter.check(item(RATE_1_RPS, Some(42), "prod")),
-            Decision::Throttled {
+            Decision::RateLimited {
                 retry_after_secs: 1
             }
         );
@@ -255,10 +255,10 @@ mod tests {
             limiter.check(item(RATE_1_RPS, Some(42), "prod")),
             Decision::Allowed
         );
-        // The refill accumulated only one token; the next request is throttled.
+        // The refill accumulated only one token; the next request is rate limited.
         assert_eq!(
             limiter.check(item(RATE_1_RPS, Some(42), "prod")),
-            Decision::Throttled {
+            Decision::RateLimited {
                 retry_after_secs: 1
             }
         );
@@ -278,7 +278,7 @@ mod tests {
         // tokens = 0.25 after 1s; deficit 0.75 at 0.25 RPS → 3s.
         assert_eq!(
             limiter.check(item(rule, Some(42), "prod")),
-            Decision::Throttled {
+            Decision::RateLimited {
                 retry_after_secs: 3
             }
         );
@@ -295,7 +295,7 @@ mod tests {
         }
         assert_eq!(
             limiter.check(item(RATE_1_RPS, Some(1), "prod")),
-            Decision::Throttled {
+            Decision::RateLimited {
                 retry_after_secs: 1
             }
         );

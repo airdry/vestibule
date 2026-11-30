@@ -13,7 +13,10 @@ use crate::decompression::{DecompressError, DecompressedBody, decompress};
 use crate::ingestion::{
     self, ForwardedMetadata, IngestionOutcome, IngestionPipeline, RateLimitDecision,
 };
-use crate::metrics::{Metrics, OTHER_ENVIRONMENT, normalize_environment};
+use crate::metrics::{
+    Metrics, OTHER_ENVIRONMENT, normalize_environment, normalize_project_id, status_class,
+};
+use crate::shutdown::ShutdownFlag;
 
 /// Pingora proxy that forwards `Pass-Through Traffic` to the configured
 /// `Upstream` and intercepts `Ingestion Route` requests into the local
@@ -29,6 +32,9 @@ pub struct DataPlaneProxy {
     ingestion: IngestionPipeline,
     metrics: Arc<Metrics>,
     settings: SharedSettings,
+    /// Counts in-flight `Ingestion Route` requests so the shutdown
+    /// flusher waits for them before the final `Ingestion Queue` sync.
+    shutdown: ShutdownFlag,
 }
 
 impl DataPlaneProxy {
@@ -37,12 +43,14 @@ impl DataPlaneProxy {
         ingestion: IngestionPipeline,
         metrics: Arc<Metrics>,
         settings: SharedSettings,
+        shutdown: ShutdownFlag,
     ) -> Self {
         Self {
             upstream,
             ingestion,
             metrics,
             settings,
+            shutdown,
         }
     }
 }
@@ -65,17 +73,35 @@ impl RouteKind {
     }
 }
 
+/// The result of handling an `Ingestion Route` request: the outcome plus
+/// the normalized request-level `environment` metric label (the store
+/// event's or the first envelope Item's environment, bucketed by the
+/// allowlist) that travels with it.
+struct IngestionResult {
+    outcome: IngestionOutcome,
+    environment: String,
+}
+
+impl IngestionResult {
+    fn new(outcome: IngestionOutcome, environment: String) -> Self {
+        Self {
+            outcome,
+            environment,
+        }
+    }
+}
+
 /// Ingestion labels resolved while handling an `Ingestion Route` request.
 struct IngestLabels {
     environment: String,
-    outcome: &'static str,
+    status_class: &'static str,
 }
 
 /// Per-request metric context carried from `request_filter` to the
 /// `logging` phase, where the port-level RED pair is recorded.
 pub struct DataPlaneCtx {
     start: Option<Instant>,
-    route_kind: RouteKind,
+    route_type: RouteKind,
     project_id: String,
     ingest: Option<IngestLabels>,
     recorded: bool,
@@ -85,7 +111,7 @@ impl Default for DataPlaneCtx {
     fn default() -> Self {
         Self {
             start: None,
-            route_kind: RouteKind::PassThrough,
+            route_type: RouteKind::PassThrough,
             project_id: String::new(),
             ingest: None,
             recorded: false,
@@ -106,29 +132,41 @@ impl ProxyHttp for DataPlaneProxy {
         // proxy filter.
         ctx.start = Some(Instant::now());
         let path = session.req_header().uri.path();
-        ctx.route_kind = if ingestion::is_ingestion_route(path) {
+        ctx.route_type = if ingestion::is_ingestion_route(path) {
             RouteKind::Ingest
         } else {
             RouteKind::PassThrough
         };
-        ctx.project_id = match ctx.route_kind {
-            RouteKind::Ingest => ingestion::project_id(path)
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
+        ctx.project_id = match ctx.route_type {
+            RouteKind::Ingest => {
+                // The label cardinality is bounded at the source: unknown
+                // project ids never reach the series maps.
+                let snapshot = self.settings.load();
+                normalize_project_id(
+                    &snapshot.rate_limits.projects,
+                    &ingestion::project_id(path)
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                )
+                .to_string()
+            }
             RouteKind::PassThrough => String::new(),
         };
-        if ctx.route_kind == RouteKind::PassThrough {
+        if ctx.route_type == RouteKind::PassThrough {
             // Metrics are recorded in `logging`, once the response status
             // is known.
             return Ok(false);
         }
 
-        let (outcome, environment) = self.ingest(session).await?;
+        // Held until the request has finished appending, so the shutdown
+        // flusher waits for it (or the deadline) before the final sync.
+        let _in_flight = self.shutdown.track_ingestion();
+        let result = self.ingest(session).await?;
         ctx.ingest = Some(IngestLabels {
-            environment,
-            outcome: outcome_label(&outcome),
+            environment: result.environment,
+            status_class: status_class_label(&result.outcome),
         });
-        match outcome {
+        match result.outcome {
             IngestionOutcome::Accepted {
                 event_id,
                 rate_limits,
@@ -144,11 +182,11 @@ impl ProxyHttp for DataPlaneProxy {
             IngestionOutcome::PayloadTooLarge => {
                 session.respond_error(413).await?;
             }
-            IngestionOutcome::Throttled {
+            IngestionOutcome::RateLimited {
                 rate_limits,
                 retry_after,
             } => {
-                respond_throttled(session, &rate_limits, retry_after).await?;
+                respond_rate_limited(session, &rate_limits, retry_after).await?;
             }
         }
         Ok(true)
@@ -188,63 +226,59 @@ impl ProxyHttp for DataPlaneProxy {
         }
         ctx.recorded = true;
 
-        let route_kind = ctx.route_kind;
+        let route_type = ctx.route_type;
         let project_id = ctx.project_id.clone();
-        let (environment, outcome) = match ctx.ingest.take() {
-            Some(labels) => (labels.environment, labels.outcome),
-            None => match route_kind {
+        let (environment, status_class) = match ctx.ingest.take() {
+            Some(labels) => (labels.environment, labels.status_class),
+            None => match route_type {
                 // The ingestion handler failed before resolving an outcome.
-                RouteKind::Ingest => (OTHER_ENVIRONMENT.to_string(), "error"),
+                RouteKind::Ingest => (OTHER_ENVIRONMENT.to_string(), "5xx"),
                 RouteKind::PassThrough => (
                     OTHER_ENVIRONMENT.to_string(),
-                    passthrough_outcome(session, error),
+                    passthrough_status_class(session, error),
                 ),
             },
         };
         self.metrics.record_http_request(
-            route_kind.as_str(),
+            route_type.as_str(),
             &project_id,
             &environment,
-            outcome,
+            status_class,
             start.elapsed(),
         );
     }
 }
 
-/// The `http_requests_total` outcome label of an ingestion outcome.
-fn outcome_label(outcome: &IngestionOutcome) -> &'static str {
+/// The `status_class` metric label of an ingestion outcome.
+fn status_class_label(outcome: &IngestionOutcome) -> &'static str {
     match outcome {
-        IngestionOutcome::Accepted { .. } => "accepted",
-        IngestionOutcome::PayloadTooLarge => "too_large",
-        IngestionOutcome::Throttled { .. } => "throttled",
+        IngestionOutcome::Accepted { .. } => "2xx",
+        IngestionOutcome::PayloadTooLarge => "4xx",
+        IngestionOutcome::RateLimited { .. } => "4xx",
     }
 }
 
-/// The `http_requests_total` outcome label of a pass-through request:
-/// `5xx` responses and proxy errors are `forwarded_error`.
-fn passthrough_outcome(session: &Session, error: Option<&Error>) -> &'static str {
+/// The `status_class` metric label of a pass-through request: proxy errors
+/// and missing responses count as `5xx`.
+fn passthrough_status_class(session: &Session, error: Option<&Error>) -> &'static str {
     if error.is_some() {
-        return "forwarded_error";
+        return "5xx";
     }
     match session.response_written() {
-        Some(response) if (500..=599).contains(&response.status.as_u16()) => "forwarded_error",
-        _ => "forwarded",
+        Some(response) => status_class(response.status.as_u16()),
+        None => "5xx",
     }
 }
 
 impl DataPlaneProxy {
     /// Reads the ingestion request body, decompresses it for inspection,
     /// and appends the original bytes to the `Ingestion Queue`.
-    ///
-    /// Returns the outcome plus the normalized request-level `environment`
-    /// label (the store event's or the first envelope Item's environment,
-    /// bucketed by the allowlist).
-    async fn ingest(&self, session: &mut Session) -> Result<(IngestionOutcome, String)> {
+    async fn ingest(&self, session: &mut Session) -> Result<IngestionResult> {
         let (route, auth) = capture_request_metadata(session);
         let max_body_bytes = self.ingestion.max_compressed_body_bytes() as usize;
 
         if content_length_exceeds(session, max_body_bytes) {
-            return Ok((
+            return Ok(IngestionResult::new(
                 IngestionOutcome::PayloadTooLarge,
                 OTHER_ENVIRONMENT.to_string(),
             ));
@@ -253,7 +287,7 @@ impl DataPlaneProxy {
         let body = match read_limited_body(session, max_body_bytes).await? {
             Some(body) => body,
             None => {
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::PayloadTooLarge,
                     OTHER_ENVIRONMENT.to_string(),
                 ));
@@ -269,7 +303,7 @@ impl DataPlaneProxy {
         ) {
             Inspection::Accepted(payload) => payload,
             Inspection::TooLarge => {
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::PayloadTooLarge,
                     OTHER_ENVIRONMENT.to_string(),
                 ));
@@ -288,7 +322,7 @@ impl DataPlaneProxy {
             RateLimitDecision::PartiallyDenied { body, rate_limits } => {
                 let auth = ingestion::strip_content_encoding(&auth);
                 accept(self, &route, &auth, &body)?;
-                return Ok((
+                return Ok(IngestionResult::new(
                     IngestionOutcome::Accepted {
                         event_id,
                         rate_limits: Some(rate_limits),
@@ -300,8 +334,8 @@ impl DataPlaneProxy {
                 rate_limits,
                 retry_after,
             } => {
-                return Ok((
-                    IngestionOutcome::Throttled {
+                return Ok(IngestionResult::new(
+                    IngestionOutcome::RateLimited {
                         rate_limits,
                         retry_after,
                     },
@@ -311,7 +345,7 @@ impl DataPlaneProxy {
         };
 
         accept(self, &route, &auth, &body)?;
-        Ok((
+        Ok(IngestionResult::new(
             IngestionOutcome::Accepted {
                 event_id,
                 rate_limits: None,
@@ -461,7 +495,7 @@ async fn read_limited_body(
 
 /// Immediately acknowledges the SDK with the configured success status and
 /// an empty or `event_id`-bearing JSON body, attaching rate limit
-/// information when any item was throttled.
+/// information when any item was rate limited.
 async fn acknowledge_ingestion(
     session: &mut Session,
     status: u16,
@@ -490,15 +524,15 @@ async fn acknowledge_ingestion(
         .await
 }
 
-/// Rejects a fully throttled request with `429 Too Many Requests` and the
+/// Rejects a fully rate-limited request with `429 Too Many Requests` and the
 /// `X-Sentry-Rate-Limits` / `Retry-After` headers.
-async fn respond_throttled(
+async fn respond_rate_limited(
     session: &mut Session,
     rate_limits: &str,
     retry_after: u64,
 ) -> Result<()> {
     let mut response = ResponseHeader::build(429, Some(2))
-        .or_err(InternalError, "failed to build the throttled response")?;
+        .or_err(InternalError, "failed to build the rate limited response")?;
     response
         .insert_header("X-Sentry-Rate-Limits", rate_limits)
         .or_err(InternalError, "failed to set the rate limits header")?;

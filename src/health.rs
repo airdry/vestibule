@@ -18,6 +18,13 @@ use tokio::sync::watch;
 
 use crate::config::{HealthcheckSettings, SharedSettings, UpstreamTarget};
 
+/// Errors surfaced when assembling the active health prober.
+#[derive(Debug, thiserror::Error)]
+pub enum HealthProberError {
+    #[error("failed to build the healthcheck client: {0}")]
+    ClientBuild(#[source] reqwest::Error),
+}
+
 /// The tracked availability state of the `Upstream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamHealth {
@@ -193,10 +200,10 @@ impl HealthProber {
         target: UpstreamTarget,
         settings: SharedSettings,
         tracker: Arc<UpstreamHealthTracker>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, HealthProberError> {
         let client = reqwest::Client::builder()
             .build()
-            .map_err(|error| format!("failed to build the healthcheck client: {error}"))?;
+            .map_err(HealthProberError::ClientBuild)?;
         Ok(Self {
             client,
             target,
@@ -250,10 +257,9 @@ impl BackgroundService for HealthProber {
 /// healthcheck path.
 fn probe_url(target: &UpstreamTarget, healthcheck: &HealthcheckSettings) -> String {
     format!(
-        "{}{}{}",
+        "{}{}",
         target.base_url(),
-        target.path_prefix,
-        healthcheck.path
+        target.prefixed_path(&healthcheck.path)
     )
 }
 

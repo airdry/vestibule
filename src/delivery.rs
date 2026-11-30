@@ -27,8 +27,9 @@ use tokio::sync::mpsc;
 use crate::codec::{Envelope, Payload};
 use crate::config::{SharedSettings, UpstreamTarget};
 use crate::health::UpstreamHealthTracker;
-use crate::ingestion::{ForwardedMetadata, lock_wal};
-use crate::metrics::Metrics;
+use crate::ingestion::ForwardedMetadata;
+use crate::metrics::{Metrics, status_class};
+use crate::wal::lock_wal;
 use crate::wal::{PendingRecord, Position, Wal};
 
 /// Tuning knobs of the delivery retry strategy.
@@ -62,12 +63,19 @@ enum Decision {
     Commit,
     /// Transient failure (5xx, network error): try again later.
     Retry,
-    /// `429 Throttled`: pause for the given duration.
-    Throttle(Duration),
+    /// `429 Too Many Requests`: pause for the given duration.
+    Pause(Duration),
+}
+
+/// Errors surfaced when assembling the delivery worker pool.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryPoolError {
+    #[error("failed to build the delivery client: {0}")]
+    ClientBuild(#[source] reqwest::Error),
 }
 
 /// Forwards `Ingestion Queue` records to the `Upstream` through a bounded
-/// worker pool with a shared drain-rate throttle. Batch and queue-TTL
+/// worker pool with a shared drain-rate limit. Batch and queue-TTL
 /// settings are read from the shared runtime settings snapshot on every
 /// dispatch cycle, so hot-reloads apply without restarting the pool.
 pub struct DeliveryPool {
@@ -94,11 +102,11 @@ impl DeliveryPool {
         settings: SharedSettings,
         health: Arc<UpstreamHealthTracker>,
         metrics: Arc<Metrics>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DeliveryPoolError> {
         let client = reqwest::Client::builder()
             .timeout(upstream.timeout)
             .build()
-            .map_err(|error| format!("failed to build the delivery client: {error}"))?;
+            .map_err(DeliveryPoolError::ClientBuild)?;
         Ok(Self {
             wal,
             client,
@@ -241,11 +249,15 @@ struct Claim {
 }
 
 /// The grouping key of compatible envelope records: identical route
-/// (project) and credentials.
+/// (project) and verbatim credentials. The credential identity is the
+/// full `X-Sentry-Auth` header value, or the `sentry_key` query
+/// parameter when the header is absent — a merged request forwards only
+/// the first record's headers, so records whose credentials differ in
+/// any way must never share a group (ADR-0002).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GroupKey {
     route: String,
-    sentry_key: String,
+    credential: String,
 }
 
 /// A queued record split into its raw parts and its parsed envelope form.
@@ -296,10 +308,10 @@ impl Dispatcher {
         if claim.record.envelope.is_some() {
             let key = GroupKey {
                 route: claim.record.route.clone(),
-                sentry_key: claim
+                credential: claim
                     .record
                     .metadata
-                    .sentry_key()
+                    .credential_identity()
                     .unwrap_or_default()
                     .to_string(),
             };
@@ -391,11 +403,9 @@ fn build_singleton_job(claim: Claim) -> Job {
 /// without a parseable envelope.
 fn build_merged_jobs(route: String, claims: Vec<Claim>) -> Vec<Job> {
     // A single-record batch is forwarded verbatim: nothing to merge.
-    if claims.len() == 1 {
-        let claim = claims
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| unreachable!("claims.len() == 1 was checked"));
+    if let [_] = claims[..] {
+        let mut claims = claims;
+        let claim = claims.swap_remove(0);
         return vec![build_singleton_job(claim)];
     }
     let mut envelopes: Vec<Envelope> = Vec::with_capacity(claims.len());
@@ -497,17 +507,7 @@ async fn run_worker(
                 return;
             }
             throttle.acquire().await;
-            match send(
-                &context.client,
-                &context.target,
-                &job.request,
-                job.ids.len(),
-                &context.policy,
-                &context.health,
-                &context.metrics,
-            )
-            .await
-            {
+            match send(&context, &job.request, job.ids.len()).await {
                 Decision::Commit => {
                     let _ = events_tx.send(Event::Done(job.ids.clone())).await;
                     break;
@@ -519,7 +519,7 @@ async fn run_worker(
                     }
                     backoff = (backoff * 2).min(context.policy.max_backoff);
                 }
-                Decision::Throttle(pause) => {
+                Decision::Pause(pause) => {
                     tokio::select! {
                         _ = shutdown.changed() => return,
                         _ = tokio::time::sleep(pause) => {}
@@ -535,28 +535,14 @@ async fn run_worker(
 /// `upstream_request_duration_seconds`, `upstream_batch_items`), and
 /// reports passive failures (transport errors, timeouts, `502`/`503`/
 /// `504`) to the health tracker.
-async fn send(
-    client: &reqwest::Client,
-    target: &UpstreamTarget,
-    request: &OutboundRequest,
-    items: usize,
-    policy: &RetryPolicy,
-    health: &UpstreamHealthTracker,
-    metrics: &Metrics,
-) -> Decision {
+async fn send(context: &WorkerContext, request: &OutboundRequest, items: usize) -> Decision {
     let start = Instant::now();
     let url = format!(
-        "{}://{}{}{}",
-        if target.tls { "https" } else { "http" },
-        target.host,
-        if is_default_port(target.tls, target.port) {
-            String::new()
-        } else {
-            format!(":{}", target.port)
-        },
-        request.url
+        "{}{}",
+        context.target.base_url(),
+        context.target.prefixed_path(&request.url)
     );
-    let mut http = client.post(&url);
+    let mut http = context.client.post(&url);
     for (name, value) in &request.headers {
         http = http.header(name, value);
     }
@@ -564,34 +550,38 @@ async fn send(
         Ok(response) => response,
         Err(error) => {
             crate::log_warn!("delivery", "request to Upstream failed: {error}");
-            health.report_passive_failure();
-            metrics.record_upstream_attempt("error", start.elapsed());
+            context.health.report_passive_failure();
+            context
+                .metrics
+                .record_upstream_attempt("error", start.elapsed());
             return Decision::Retry;
         }
     };
     if matches!(response.status().as_u16(), 502..=504) {
-        health.report_passive_failure();
+        context.health.report_passive_failure();
     }
     let retry_after = response
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok());
     let status = response.status();
-    let outcome = match status.as_u16() {
-        200..=299 => "success",
-        429 => "throttled",
-        400..=499 => "dropped",
-        _ => "error",
-    };
+    let status_class = status_class(status.as_u16());
     let decision = classify_response(
         status,
         retry_after,
-        policy.initial_backoff,
-        policy.retry_after_cap,
+        context.policy.initial_backoff,
+        context.policy.retry_after_cap,
     );
-    metrics.record_upstream_attempt(outcome, start.elapsed());
+    context
+        .metrics
+        .record_upstream_attempt(status_class, start.elapsed());
     if matches!(decision, Decision::Commit) {
-        metrics.record_upstream_batch(outcome, items);
+        context.metrics.record_upstream_batch(items);
+        // An unrecoverable `4xx` (anything but `429`) drops the whole batch:
+        // the records are counted and the checkpoint commits past them.
+        if (400..=499).contains(&status.as_u16()) && status.as_u16() != 429 {
+            context.metrics.record_upstream_4xx_drops(items as u64);
+        }
     }
     decision
 }
@@ -697,7 +687,7 @@ fn classify_response(
         200..=299 => Decision::Commit,
         429 => {
             let pause = parse_retry_after(retry_after, cap).unwrap_or(default_throttle);
-            Decision::Throttle(pause)
+            Decision::Pause(pause)
         }
         400..=499 => {
             crate::log_warn!(
@@ -716,17 +706,13 @@ fn parse_retry_after(value: Option<&str>, cap: Duration) -> Option<Duration> {
     Some(Duration::from_secs(seconds).min(cap))
 }
 
-fn is_default_port(tls: bool, port: u16) -> bool {
-    if tls { port == 443 } else { port == 80 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn classifies_response_statuses() {
-        use Decision::{Commit, Retry, Throttle};
+        use Decision::{Commit, Pause, Retry};
 
         let default_backoff = Duration::from_secs(1);
         let cap = Duration::from_secs(300);
@@ -745,9 +731,9 @@ mod tests {
         assert_eq!(classify(401, None), Commit);
         assert_eq!(classify(500, None), Retry);
         assert_eq!(classify(503, None), Retry);
-        assert_eq!(classify(429, Some("2")), Throttle(Duration::from_secs(2)));
+        assert_eq!(classify(429, Some("2")), Pause(Duration::from_secs(2)));
         // Without Retry-After the default throttle applies.
-        assert_eq!(classify(429, None), Throttle(default_backoff));
+        assert_eq!(classify(429, None), Pause(default_backoff));
     }
 
     #[test]

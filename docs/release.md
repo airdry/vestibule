@@ -99,13 +99,13 @@ For `version = "1.0.0"` the published tags are:
 | `1` | tip of the major line |
 | `sha-<short>` | the exact commit |
 
-A pre-1.0 release is deliberately narrower. For `version = "0.9.0"` only these
+A pre-1.0 release is deliberately narrower. For `version = "0.10.0"` only these
 are published:
 
 | Tag | Meaning |
 | --- | --- |
-| `0.9.0` | immutable release |
-| `0.9` | tip of the minor line |
+| `0.10.0` | immutable release |
+| `0.10` | tip of the minor line |
 | `sha-<short>` | the exact commit |
 
 A 0.x line makes no stability promise, so it gets no major tag either: `0` would

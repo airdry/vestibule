@@ -499,6 +499,24 @@ impl ServiceProcess {
             .code()
             .unwrap_or(-1)
     }
+
+    /// Waits for the process to exit within `budget` and returns its exit
+    /// code, or `None` when it is still running after the budget (the
+    /// process is killed to not leak it into the next test).
+    pub fn wait_within(mut self, budget: Duration) -> Option<i32> {
+        let deadline = Instant::now() + budget;
+        loop {
+            match self.child.try_wait().expect("poll service process exit") {
+                Some(status) => return status.code(),
+                None if Instant::now() > deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return None;
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
 }
 
 /// Extracts the configured plane addresses from a config YAML (tests only).
@@ -626,16 +644,18 @@ pub fn scrape_metrics_at(admin_url: &str) -> Vec<MetricSample> {
     parse_metrics(&response.text().expect("read the exposition body"))
 }
 
-/// The `queue_items` gauge: records pending beyond the checkpoint.
+/// The `vestibule_queue_items` gauge: records pending beyond the checkpoint.
 pub fn queue_items_at(admin_url: &str) -> Option<f64> {
-    metric_value(&scrape_metrics_at(admin_url), "queue_items", &[])
+    metric_value(&scrape_metrics_at(admin_url), "vestibule_queue_items", &[])
 }
 
 /// Blocks until the Admin Plane reports the wanted `Upstream Health` on the
-/// `upstream_healthy` gauge.
+/// `vestibule_upstream_healthy` gauge.
 pub fn wait_until_health(app: &TestApp, healthy: bool) {
     let wanted = if healthy { 1.0 } else { 0.0 };
-    wait_until(|| metric_value(&scrape_metrics(app), "upstream_healthy", &[]) == Some(wanted));
+    wait_until(|| {
+        metric_value(&scrape_metrics(app), "vestibule_upstream_healthy", &[]) == Some(wanted)
+    });
 }
 
 /// Minimal YAML configuration for the given Upstream URL and ports.

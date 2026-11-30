@@ -49,7 +49,7 @@ fn deliveries_of(upstream: &MockUpstream, body: &[u8]) -> usize {
 fn pending_items(service: &ServiceProcess) -> Option<f64> {
     metric_value(
         &support::scrape_metrics_at(&service.admin_url),
-        "queue_items",
+        "vestibule_queue_items",
         &[],
     )
 }

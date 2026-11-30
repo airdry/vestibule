@@ -16,11 +16,19 @@ use pingora::proxy::{ProxyHttp, Session};
 
 use crate::config::Config;
 use crate::health::UpstreamHealthTracker;
-use crate::ingestion::lock_wal;
 use crate::metrics::{Metrics, ScrapeSample, render_scrape_samples};
 use crate::reload::{ReloadManager, ReloadOutcome};
 use crate::shutdown::ShutdownFlag;
-use crate::wal::Wal;
+use crate::wal::lock_wal;
+use crate::wal::{Wal, WalError};
+
+/// Errors surfaced by the Admin Plane status endpoints.
+#[derive(Debug, thiserror::Error)]
+pub enum AdminError {
+    /// Reading the `Ingestion Queue` utilization failed.
+    #[error("failed to read the ingestion queue: {0}")]
+    Queue(#[from] WalError),
+}
 
 /// Shared state reported on the Admin Plane status endpoints.
 pub struct StatusReport {
@@ -54,10 +62,8 @@ impl StatusReport {
     }
 
     /// The `GET /status` document as JSON.
-    fn status_json(&self) -> Result<serde_json::Value, String> {
-        let utilization = lock_wal(&self.wal)
-            .utilization()
-            .map_err(|error| error.to_string())?;
+    fn status_json(&self) -> Result<serde_json::Value, AdminError> {
+        let utilization = lock_wal(&self.wal).utilization()?;
         let reload = self.reload.state();
         Ok(serde_json::json!({
             "upstream": {
@@ -73,6 +79,10 @@ impl StatusReport {
             },
             "config": {
                 "status": if reload.last_error.is_some() { "reload-failed" } else { "loaded" },
+                // The active config version: `0` for the startup file, +1
+                // per accepted reload (story 35). `reloads` is an alias of
+                // the same counter.
+                "version": reload.reloads,
                 "reloads": reload.reloads,
                 "last_reload_error": reload.last_error,
             },
@@ -91,14 +101,14 @@ impl StatusReport {
         let reload = self.reload.state();
         let mut samples = vec![
             ScrapeSample {
-                name: "upstream_healthy",
+                name: "vestibule_upstream_healthy",
                 help: "1 while Upstream Health is Healthy, 0 while Unhealthy.",
                 kind: "gauge",
                 labels: vec![],
                 value: i32::from(self.health.is_healthy()) as f64,
             },
             ScrapeSample {
-                name: "config_reload_success",
+                name: "vestibule_config_reload_success",
                 help: "1 while the last configuration reload succeeded.",
                 kind: "gauge",
                 labels: vec![],
@@ -109,28 +119,28 @@ impl StatusReport {
         if let Ok(utilization) = wal.utilization() {
             samples.extend([
                 ScrapeSample {
-                    name: "queue_bytes",
+                    name: "vestibule_queue_bytes",
                     help: "On-disk bytes of Ingestion Queue records pending beyond the checkpoint.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.pending_bytes as f64,
                 },
                 ScrapeSample {
-                    name: "queue_segments",
+                    name: "vestibule_queue_segments",
                     help: "Number of Ingestion Queue segment files on disk.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.segments as f64,
                 },
                 ScrapeSample {
-                    name: "queue_items",
+                    name: "vestibule_queue_items",
                     help: "Number of Ingestion Queue records pending beyond the checkpoint.",
                     kind: "gauge",
                     labels: vec![],
                     value: utilization.pending_items as f64,
                 },
                 ScrapeSample {
-                    name: "queue_oldest_age_seconds",
+                    name: "vestibule_queue_oldest_age_seconds",
                     help: "Age of the oldest pending Ingestion Queue record; 0 when drained.",
                     kind: "gauge",
                     labels: vec![],
@@ -145,18 +155,32 @@ impl StatusReport {
         drop(wal);
         samples.extend([
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Ingestion Queue records dropped, by reason.",
                 kind: "counter",
-                labels: vec![("reason", "expired".to_string())],
+                labels: vec![("reason", "ttl".to_string())],
                 value: drops.expired as f64,
             },
             ScrapeSample {
-                name: "queue_dropped_total",
+                name: "vestibule_queue_dropped_total",
                 help: "Ingestion Queue records dropped, by reason.",
                 kind: "counter",
                 labels: vec![("reason", "overflow".to_string())],
                 value: drops.evicted as f64,
+            },
+            ScrapeSample {
+                name: "vestibule_queue_dropped_total",
+                help: "Ingestion Queue records dropped, by reason.",
+                kind: "counter",
+                labels: vec![("reason", "upstream_4xx".to_string())],
+                value: self.metrics.upstream_4xx_drops() as f64,
+            },
+            ScrapeSample {
+                name: "vestibule_queue_dropped_total",
+                help: "Ingestion Queue records dropped, by reason.",
+                kind: "counter",
+                labels: vec![("reason", "corrupt".to_string())],
+                value: drops.corrupt as f64,
             },
         ]);
         text.push_str(&render_scrape_samples(&samples));
@@ -243,8 +267,8 @@ impl ProxyHttp for AdminPlane {
                     let body = format!("{document}\n");
                     respond_json(session, 200, body).await?;
                 }
-                Err(message) => {
-                    let body = format!("{}\n", serde_json::json!({ "error": message }));
+                Err(error) => {
+                    let body = format!("{}\n", serde_json::json!({ "error": error.to_string() }));
                     respond_json(session, 500, body).await?;
                 }
             },
@@ -291,4 +315,64 @@ async fn respond_prometheus(session: &mut Session, body: String) -> Result<()> {
     session
         .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use crate::clock::SystemClock;
+    use crate::config::{QueueSettings, shared_settings};
+
+    /// A `StatusReport` wired to a WAL whose queue directory has been
+    /// removed, so `utilization()` fails with a typed `WalError`. The
+    /// returned `TempDir` must be kept alive for the duration of the test.
+    fn status_with_broken_queue() -> (StatusReport, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let settings = QueueSettings {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1024 * 1024,
+            segment_size_bytes: 1024 * 1024,
+            max_age: Duration::from_secs(3600),
+            overflow_policy: crate::config::OverflowPolicy::DropOldest,
+            fsync_mode: crate::config::FsyncMode::EveryWrite,
+            fsync_interval: Duration::from_millis(200),
+            max_frame_bytes: 64 * 1024,
+        };
+        let wal = Wal::open(dir.path(), &settings, Arc::new(SystemClock)).expect("open wal");
+        std::fs::remove_dir_all(dir.path()).expect("remove queue dir");
+
+        let yaml = "server:\n\
+                     \x20 data_plane_addr: \"127.0.0.1:0\"\n\
+                     \x20 admin_addr: \"127.0.0.1:0\"\n\
+                     upstream:\n\
+                     \x20 url: \"http://127.0.0.1:1\"\n\
+                     queue:\n\
+                     \x20 dir: \"/tmp/unused\"\n";
+        let config = Config::from_str(yaml, "<test config>").expect("parse test config");
+        let status = StatusReport::new(
+            Arc::new(UpstreamHealthTracker::new(shared_settings(&config))),
+            Arc::new(std::sync::Mutex::new(wal)),
+            &config,
+            Arc::new(ReloadManager::new(
+                std::path::PathBuf::from("/tmp/unused"),
+                &config,
+                shared_settings(&config),
+            )),
+            Arc::new(Metrics::new()),
+        );
+        (status, dir)
+    }
+
+    #[test]
+    fn status_json_propagates_a_typed_queue_error() {
+        let (status, _dir) = status_with_broken_queue();
+        let error = status.status_json().expect_err("queue read failed");
+        assert!(
+            matches!(error, AdminError::Queue(crate::wal::WalError::Io { .. })),
+            "the typed WAL error must reach the handler, got {error:?}"
+        );
+    }
 }

@@ -2,11 +2,12 @@
 
 Three intentionally small applications used to exercise `vestibule`
 with different Sentry SDKs, languages, and HTTP frameworks, plus the rate
-limiter itself. Docker Compose starts four containers on one internal network:
+limiter itself. Docker Compose starts five containers on one internal network:
 
 | Service              | Project | Purpose                                                         |
 | -------------------- | ------- | --------------------------------------------------------------- |
 | `vestibule` | -       | Production image built from the repository-root `Dockerfile`    |
+| `nginx`     | -       | Official self-hosted Sentry nginx config as the Upstream (stub) |
 | `fastapi`            | `1`     | Python 3.13 + FastAPI + `sentry-sdk[fastapi]` 2.23.1            |
 | `fastify`            | `2`     | Node.js 22 + Fastify 5 + `@sentry/node` 9.6.0                    |
 | `fiber`              | `3`     | Go 1.24 + Fiber 2 + `sentry-go` v0.31.0                          |
@@ -34,13 +35,13 @@ application from its own `Dockerfile`.
 ```bash
 cd sample-apps
 docker compose up -d --build
-docker compose ps          # four containers
+docker compose ps          # five containers
 ```
 
 From the repository root the same flow is available through `mise`:
 
 ```bash
-mise run sample-apps        # docker compose up -d --build, four containers
+mise run sample-apps        # docker compose up -d --build, five containers
 mise run sample-apps-logs   # follow all container logs
 mise run sample-apps-down   # stop the stack
 ```
@@ -221,16 +222,38 @@ The rate limiter container has no Compose-level `healthcheck`: the distroless
 image intentionally contains no shell or curl/wget. Use the Admin Plane
 endpoints from the host, or the Kubernetes probes from ticket 09, to check it.
 
-The sample stack does **not** run Sentry itself. The default upstream is:
+## Topology: apps → vestibule → nginx → *stub*
+
+The sample stack does **not** run Sentry itself. The Upstream is the `nginx`
+service, which runs the official `getsentry/self-hosted`
+[nginx.conf](https://github.com/getsentry/self-hosted/blob/master/nginx.conf)
+adapted for the sample stack ([nginx.conf](./nginx.conf); every deviation from
+the original is called out with a `DEVIATION:` comment):
 
 ```text
-http://upstream:9000
+sample apps (SDKs) → vestibule (Data Plane :8080) → nginx (:8080) → *stub*
 ```
 
-Point it at your self-hosted Sentry/Relay on the same Compose network, or run a
-capture server with the network alias `upstream`. While the upstream is
-unavailable, `vestibule` still accepts SDK traffic and stores it in the
-disk queue; `GET /status` shows the pending items and
+**The nginx success responses are a test-only stub, not a Relay.** The
+ingestion routes (`/api/{id}/envelope/`, `/api/store/`) answer `200` directly
+from nginx without parsing the body, so the delivery path can be observed end
+to end without a real Sentry installation. A dedicated `GET
+/upstream-healthcheck` endpoint returns `200` for vestibule's active upstream
+probes (see `upstream.healthcheck.path` in
+[vestibule.yaml](./vestibule.yaml)); it is an exact-match location and can
+never be captured by the ingestion route patterns. Everything that is not an
+ingestion route answers `503`, which makes unexpected pass-through traffic
+visible. To send telemetry to a real Sentry, point `upstream.url` at your
+self-hosted Sentry/Relay instead.
+
+The delivered ingestion routes show up in the nginx access log:
+
+```bash
+docker compose logs nginx | rg 'envelope|/api/store/'
+```
+
+While the stack is starting, vestibule still accepts SDK traffic and stores it
+in the disk queue; `GET /status` shows the pending items and
 `GET /metrics` exposes the queue and upstream-health gauges.
 
 ## Reading the logs
@@ -239,6 +262,7 @@ All containers write JSON logs to stdout. Follow one service at a time:
 
 ```bash
 docker compose logs -f vestibule
+docker compose logs -f nginx
 docker compose logs -f fastapi
 docker compose logs -f fastify
 docker compose logs -f fiber
@@ -262,6 +286,7 @@ Set `LOG_LEVEL=trace` for the extra per-item detail emitted at trace level.
 ```text
 sample-apps/
 ├── compose.yaml
+├── nginx.conf               # mounted into the nginx container (the Upstream)
 ├── vestibule.yaml           # mounted into the vestibule container
 ├── traffic.py               # uv traffic generator for the three apps
 ├── fastapi/                 # Python 3.13 + FastAPI + sentry-sdk 2.23.1

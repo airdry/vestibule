@@ -16,25 +16,56 @@ use pingora::proxy::http_proxy_service_with_name;
 use pingora::server::configuration::ServerConf;
 
 use crate::admin_plane::{AdminPlane, StatusReport};
+use crate::clock::SystemClock;
 use crate::config::{Config, FsyncMode, shared_settings};
 use crate::data_plane::DataPlaneProxy;
-use crate::delivery::{DeliveryPool, RetryPolicy};
-use crate::health::{HealthProber, UpstreamHealthTracker};
-use crate::ingestion::{IngestionPipeline, lock_wal};
+use crate::delivery::{DeliveryPool, DeliveryPoolError, RetryPolicy};
+use crate::health::{HealthProber, HealthProberError, UpstreamHealthTracker};
+use crate::ingestion::IngestionPipeline;
 use crate::logging;
 use crate::metrics::Metrics;
 use crate::rate_limit::RateLimiter;
 use crate::reload::{ConfigWatcher, ReloadManager, SighupReloader};
-use crate::shutdown::{ShutdownFlag, WalFlusher};
-use crate::wal::{SystemClock, Wal};
+use crate::shutdown::{ProcessExit, ShutdownFlag, WalFlusher};
+use crate::wal::lock_wal;
+use crate::wal::{Wal, WalError};
+
+/// Pingora's grace period: an uninterruptible sleep that keeps the
+/// runtimes alive after the shutdown broadcast. It must outlast the whole
+/// drain (the hot-reloadable `shutdown_timeout` quiesce wait plus the
+/// final sync), so it is a fixed generous ceiling rather than a value
+/// derived from the startup config: a reloaded `shutdown_timeout` can grow
+/// after startup. The `WalFlusher` terminates the process through the
+/// injected [`crate::shutdown::ProcessExit`] once the sync
+/// is done, so the ceiling never delays a quiesced exit; a hung drain is
+/// bounded by the orchestrator's own termination grace period.
+const GRACE_PERIOD_SECONDS: u64 = 60 * 60;
+
+/// The production exit: terminates the OS process immediately, skipping
+/// the destructors of every other service. Deliberate (ticket 23):
+/// Pingora's grace period is an uninterruptible sleep followed by a
+/// runtime teardown that drops async tasks, so exiting right after the
+/// final sync keeps a quiesced process prompt and still exits `0` when
+/// the deadline cut the drain short. Living here keeps the
+/// process-lifetime decision at the composition root.
+#[derive(Debug, Default, Clone, Copy)]
+struct SystemExit;
+
+impl ProcessExit for SystemExit {
+    fn exit(&self, code: i32) {
+        std::process::exit(code);
+    }
+}
 
 /// Errors while assembling or starting the server.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("failed to initialize the pingora server: {message}")]
-    ServerInit { message: String },
-    #[error("failed to open the ingestion queue: {message}")]
-    QueueInit { message: String },
+    #[error("failed to build the health prober: {0}")]
+    ProberInit(#[from] HealthProberError),
+    #[error("failed to build the delivery worker pool: {0}")]
+    DeliveryInit(#[from] DeliveryPoolError),
+    #[error("failed to open the ingestion queue: {0}")]
+    QueueInit(#[from] WalError),
 }
 
 /// Runs the service on both planes until the process exits.
@@ -53,19 +84,14 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     let mut server = Server::new_with_opt_and_conf(
         None,
         ServerConf {
-            grace_period_seconds: Some(0),
-            graceful_shutdown_timeout_seconds: Some(config.server.shutdown_timeout.as_secs()),
+            grace_period_seconds: Some(GRACE_PERIOD_SECONDS),
             ..ServerConf::default()
         },
     );
     server.bootstrap();
 
-    let wal =
-        Wal::open(&config.queue.dir, &config.queue, Arc::new(SystemClock)).map_err(|error| {
-            AppError::QueueInit {
-                message: error.to_string(),
-            }
-        })?;
+    let wal = Wal::open(&config.queue.dir, &config.queue, Arc::new(SystemClock))
+        .map_err(AppError::QueueInit)?;
     let wal = Arc::new(Mutex::new(wal));
 
     // The shared hot-reloadable settings snapshot, swapped by the reload
@@ -96,6 +122,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
             ingestion,
             Arc::clone(&metrics),
             Arc::clone(&shared),
+            shutdown_flag.clone(),
         ),
         "Data Plane",
     );
@@ -120,7 +147,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
         Arc::clone(&shared),
         Arc::clone(&health_tracker),
     )
-    .map_err(|message| AppError::ServerInit { message })?;
+    .map_err(AppError::ProberInit)?;
     server.add_service(background_service("Health Prober", prober));
 
     let delivery_worker = DeliveryPool::new(
@@ -131,7 +158,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
         health_tracker,
         Arc::clone(&metrics),
     )
-    .map_err(|message| AppError::ServerInit { message })?;
+    .map_err(AppError::DeliveryInit)?;
     server.add_service(background_service("Delivery Worker", delivery_worker));
 
     if config.queue.fsync_mode == FsyncMode::Periodic {
@@ -151,11 +178,16 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Infallible, AppError>
     ));
     server.add_service(background_service(
         "Readiness Drainer",
-        crate::shutdown::ReadinessDrainer::new(shutdown_flag),
+        crate::shutdown::ReadinessDrainer::new(shutdown_flag.clone()),
     ));
     server.add_service(background_service(
         "WAL Flusher",
-        WalFlusher::new(Arc::clone(&wal)),
+        WalFlusher::new(
+            Arc::clone(&wal),
+            shutdown_flag,
+            Arc::clone(&shared),
+            Arc::new(SystemExit),
+        ),
     ));
 
     server.add_service(data_plane);

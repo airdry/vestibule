@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::codec::{ItemCategory, Payload};
 use crate::config::{RateLimitSettings, SharedSettings};
-use crate::metrics::{Metrics, normalize_environment};
+use crate::metrics::{Metrics, normalize_environment, normalize_project_id};
 use crate::rate_limit::{self, CheckItem, Decision, RateLimiter};
-use crate::wal::{Wal, WalError};
+use crate::wal::{Wal, WalError, lock_wal};
 
 /// Decides whether `path` is an `Ingestion Route`.
 ///
@@ -73,37 +73,27 @@ impl ForwardedMetadata {
         metadata
     }
 
-    /// The normalized `sentry_key` credential carried by this request: from
-    /// the `X-Sentry-Auth` header when present, otherwise from the
-    /// `sentry_key` query parameter. `None` marks requests without a
-    /// recognizable credential.
-    pub fn sentry_key(&self) -> Option<&str> {
-        let auth_header = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-sentry-auth"))
-            .map(|(_, value)| value.as_str());
-        if let Some(value) = auth_header {
-            return sentry_key_from_auth_header(value);
+    /// The verbatim credential identity of this request: the full
+    /// `X-Sentry-Auth` header value when present, otherwise the
+    /// `sentry_key` query parameter. Merge Groups key on this value so
+    /// that records with different auth credentials are never combined
+    /// into one outbound request (ADR-0002): a merged request forwards
+    /// only the first record's headers, so anything but a verbatim match
+    /// would silently change the credentials of the others.
+    pub fn credential_identity(&self) -> Option<&str> {
+        if let Some(value) = self.auth_header() {
+            return Some(value);
         }
         sentry_key_from_query(&self.query)
     }
-}
 
-/// Extracts `sentry_key` from an `X-Sentry-Auth` header value such as
-/// `"Sentry sentry_key=abc, sentry_version=7"`. Parameter names match
-/// case-insensitively; the value is returned verbatim.
-fn sentry_key_from_auth_header(value: &str) -> Option<&str> {
-    value
-        .trim_start_matches("Sentry")
-        .split(',')
-        .map(str::trim)
-        .find_map(|parameter| {
-            let (name, value) = parameter.split_once('=')?;
-            name.trim()
-                .eq_ignore_ascii_case("sentry_key")
-                .then_some(value.trim())
-        })
+    /// The verbatim `X-Sentry-Auth` header value, if present.
+    fn auth_header(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-sentry-auth"))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Extracts the `sentry_key` query parameter value, if present.
@@ -114,26 +104,20 @@ fn sentry_key_from_query(query: &str) -> Option<&str> {
     })
 }
 
-/// Locks the `Ingestion Queue`, tolerating lock poisoning: the queue state
-/// itself is always valid, so we prefer continuing over failing the request.
-pub fn lock_wal(wal: &Mutex<Wal>) -> std::sync::MutexGuard<'_, Wal> {
-    wal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// The outcome of handling an `Ingestion Route` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestionOutcome {
     /// The payload was durably appended to the `Ingestion Queue`; carries
     /// the envelope header's `event_id` when one was parsed and the
-    /// `X-Sentry-Rate-Limits` value when any item was throttled.
+    /// `X-Sentry-Rate-Limits` value when any item was rate limited.
     Accepted {
         event_id: Option<String>,
         rate_limits: Option<String>,
     },
     /// The payload exceeded a configured size limit.
     PayloadTooLarge,
-    /// Every item was throttled; nothing was written to the queue.
-    Throttled {
+    /// Every item was rate limited; nothing was written to the queue.
+    RateLimited {
         /// Value for the `X-Sentry-Rate-Limits` response header.
         rate_limits: String,
         /// Value for the `Retry-After` response header (seconds).
@@ -146,10 +130,10 @@ pub enum IngestionOutcome {
 pub enum RateLimitDecision {
     /// Every item passed (or the payload failed to parse: fail open).
     Allowed,
-    /// Some items were throttled; carries the rebuilt envelope bytes with
+    /// Some items were rate limited; carries the rebuilt envelope bytes with
     /// only the allowed items.
     PartiallyDenied { body: Vec<u8>, rate_limits: String },
-    /// Every item was throttled.
+    /// Every item was rate limited.
     FullyDenied {
         rate_limits: String,
         retry_after: u64,
@@ -231,9 +215,15 @@ impl IngestionPipeline {
         let snapshot = self.settings.load();
         let (decision, items) =
             evaluate_detailed(&self.rate_limiter, &snapshot.rate_limits, route, payload);
-        let project = project_id(route)
-            .map(|id| id.to_string())
-            .unwrap_or_default();
+        // The label cardinality is bounded at the source: unknown project
+        // ids never reach the series maps.
+        let project = normalize_project_id(
+            &snapshot.rate_limits.projects,
+            &project_id(route)
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        )
+        .to_string();
         for item in items {
             self.metrics.record_ingest_item(
                 &project,
@@ -242,6 +232,9 @@ impl IngestionPipeline {
                     &item.environment,
                 ),
                 item.category.as_str(),
+                // The label value stays "throttled" on purpose: it is a
+                // spec-visible metric label (see the GLOSSARY exception
+                // next to the Rate Limit Rule *Avoid* entry).
                 if item.allowed {
                     "accepted"
                 } else {
@@ -337,7 +330,7 @@ pub fn evaluate_detailed(
 }
 
 /// Checks one item against its resolved `Rate Limit Rule`, recording it in
-/// `denials` when throttled. Returns whether the item passed.
+/// `denials` when rate limited. Returns whether the item passed.
 fn check_item(
     rate_limiter: &RateLimiter,
     settings: &RateLimitSettings,
@@ -354,7 +347,7 @@ fn check_item(
         rule,
     }) {
         Decision::Allowed => true,
-        Decision::Throttled { retry_after_secs } => {
+        Decision::RateLimited { retry_after_secs } => {
             denials.record(category, project, retry_after_secs);
             false
         }
@@ -371,7 +364,7 @@ pub(crate) fn strip_content_encoding(auth: &str) -> String {
     metadata.encode()
 }
 
-/// Collects throttled items into `X-Sentry-Rate-Limits` header entries.
+/// Collects rate-limited items into `X-Sentry-Rate-Limits` header entries.
 #[derive(Default)]
 struct Denials {
     /// `(category, project scope)` → the largest `retry_after` seen.
@@ -428,8 +421,8 @@ pub fn project_id(path: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
     use crate::config::{Config, RateLimitSettings, Rule, ScopeRules};
-    use crate::wal::Clock;
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -491,65 +484,6 @@ mod tests {
     #[test]
     fn decodes_empty_metadata() {
         assert_eq!(ForwardedMetadata::decode(""), ForwardedMetadata::default());
-    }
-
-    #[test]
-    fn sentry_key_is_extracted_from_the_auth_header() {
-        let metadata = ForwardedMetadata {
-            query: String::new(),
-            headers: vec![(
-                "x-sentry-auth".into(),
-                "Sentry sentry_key=abc123, sentry_version=7".into(),
-            )],
-        };
-
-        assert_eq!(metadata.sentry_key(), Some("abc123"));
-    }
-
-    #[test]
-    fn sentry_key_falls_back_to_the_query_parameter() {
-        let metadata = ForwardedMetadata {
-            query: "sentry_version=7&sentry_key=abc123".into(),
-            headers: vec![],
-        };
-
-        assert_eq!(metadata.sentry_key(), Some("abc123"));
-    }
-
-    #[test]
-    fn sentry_key_matching_is_case_insensitive_on_names_only() {
-        // The auth header wins over the query; parameter order does not
-        // matter and parameter names are matched case-insensitively, but the
-        // key value itself is compared verbatim.
-        let header_only = ForwardedMetadata {
-            query: String::new(),
-            headers: vec![(
-                "x-sentry-auth".into(),
-                "Sentry SENTRY_VERSION=7, sentry_key=Key-Value".into(),
-            )],
-        };
-        assert_eq!(header_only.sentry_key(), Some("Key-Value"));
-
-        let query_only = ForwardedMetadata {
-            query: "SENTRY_KEY=query-key".into(),
-            headers: vec![],
-        };
-        assert_eq!(query_only.sentry_key(), Some("query-key"));
-    }
-
-    #[test]
-    fn sentry_key_is_none_without_credentials() {
-        let neither = ForwardedMetadata {
-            query: "sentry_version=7".into(),
-            headers: vec![("content-type".into(), "application/json".into())],
-        };
-        assert_eq!(neither.sentry_key(), None);
-
-        let auth_without_key = ForwardedMetadata {
-            query: String::new(),
-            headers: vec![("x-sentry-auth".into(), "Sentry sentry_version=7".into())],
-        };
-        assert_eq!(auth_without_key.sentry_key(), None);
     }
 
     struct MockClock(std::sync::Mutex<u64>);
@@ -694,7 +628,7 @@ mod tests {
         };
         assert_eq!(rate_limits, "1:transaction:42");
         // The rebuilt envelope keeps the header line, the event item and the
-        // first transaction item, dropping the throttled second transaction.
+        // first transaction item, dropping the rate-limited second transaction.
         let expected = b"{}\n{\"type\":\"event\",\"length\":2}\n{}\n{\"type\":\"transaction\",\"length\":2}\n{}\n";
         assert_eq!(body, expected);
     }

@@ -92,24 +92,24 @@ fn metrics_endpoint_serves_prometheus_text_with_gauges() {
 
     // Push families with their HELP/TYPE headers.
     for header in [
-        "# TYPE http_requests_total counter",
-        "# TYPE http_request_duration_seconds histogram",
-        "# TYPE ingest_items_total counter",
-        "# TYPE upstream_requests_total counter",
-        "# TYPE upstream_request_duration_seconds histogram",
-        "# TYPE upstream_batch_items counter",
+        "# TYPE vestibule_http_requests_total counter",
+        "# TYPE vestibule_http_request_duration_seconds histogram",
+        "# TYPE vestibule_ingest_items_total counter",
+        "# TYPE vestibule_upstream_requests_total counter",
+        "# TYPE vestibule_upstream_request_duration_seconds histogram",
+        "# TYPE vestibule_upstream_batch_items histogram",
     ] {
         assert!(body.contains(header), "missing {header} in:\n{body}");
     }
     // Scrape-time gauges and counters.
     for header in [
-        "# TYPE queue_bytes gauge",
-        "# TYPE queue_segments gauge",
-        "# TYPE queue_items gauge",
-        "# TYPE queue_oldest_age_seconds gauge",
-        "# TYPE queue_dropped_total counter",
-        "# TYPE upstream_healthy gauge",
-        "# TYPE config_reload_success gauge",
+        "# TYPE vestibule_queue_bytes gauge",
+        "# TYPE vestibule_queue_segments gauge",
+        "# TYPE vestibule_queue_items gauge",
+        "# TYPE vestibule_queue_oldest_age_seconds gauge",
+        "# TYPE vestibule_queue_dropped_total counter",
+        "# TYPE vestibule_upstream_healthy gauge",
+        "# TYPE vestibule_config_reload_success gauge",
     ] {
         assert!(body.contains(header), "missing {header} in:\n{body}");
     }
@@ -117,7 +117,8 @@ fn metrics_endpoint_serves_prometheus_text_with_gauges() {
 
 #[test]
 fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
-    let (app, upstream) = start();
+    // Project 42 is configured, so it keeps its own metric label.
+    let (app, upstream) = start_with("rate_limits:\n  projects:\n    42: {}\n");
 
     // One accepted ingestion request and one pass-through request: both
     // hit the Data Plane port, so both are counted in http_requests_total.
@@ -135,13 +136,13 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_requests_total",
+            "vestibule_http_requests_total",
             &[
                 ("direction", "inbound"),
-                ("route_kind", "ingest"),
+                ("route_type", "ingest"),
                 ("project_id", "42"),
                 ("environment", "prod"),
-                ("outcome", "accepted"),
+                ("status_class", "2xx"),
             ]
         ),
         Some(1.0),
@@ -150,13 +151,13 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_requests_total",
+            "vestibule_http_requests_total",
             &[
                 ("direction", "inbound"),
-                ("route_kind", "passthrough"),
+                ("route_type", "passthrough"),
                 ("project_id", ""),
                 ("environment", "other"),
-                ("outcome", "forwarded"),
+                ("status_class", "2xx"),
             ]
         ),
         Some(1.0),
@@ -165,8 +166,8 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_request_duration_seconds_count",
-            &[("route_kind", "ingest"), ("outcome", "accepted")],
+            "vestibule_http_request_duration_seconds_count",
+            &[("route_type", "ingest")],
         ),
         Some(1.0),
         "the mandatory request latency histogram observed the request"
@@ -174,8 +175,8 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_request_duration_seconds_count",
-            &[("route_kind", "passthrough"), ("outcome", "forwarded")],
+            "vestibule_http_request_duration_seconds_count",
+            &[("route_type", "passthrough")],
         ),
         Some(1.0)
     );
@@ -185,8 +186,8 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
     support::wait_until(|| {
         metric_value(
             &scrape_metrics(&app),
-            "upstream_requests_total",
-            &[("outcome", "success")],
+            "vestibule_upstream_requests_total",
+            &[("status_class", "2xx")],
         ) == Some(1.0)
     });
     let _ = upstream;
@@ -195,7 +196,7 @@ fn counts_inbound_requests_at_the_port_by_direction_and_outcome() {
 #[test]
 fn counts_throttled_requests_with_the_throttled_outcome() {
     let (app, _upstream) = start_with(
-        "rate_limits:\n  max_buckets: 100\n  defaults:\n    event: {rate: 1, burst: 1}\n",
+        "rate_limits:\n  max_buckets: 100\n  projects:\n    42: {}\n  defaults:\n    event: {rate: 1, burst: 1}\n",
     );
 
     // First request passes, second is fully throttled.
@@ -216,13 +217,13 @@ fn counts_throttled_requests_with_the_throttled_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_requests_total",
+            "vestibule_http_requests_total",
             &[
                 ("direction", "inbound"),
-                ("route_kind", "ingest"),
+                ("route_type", "ingest"),
                 ("project_id", "42"),
                 ("environment", "prod"),
-                ("outcome", "accepted"),
+                ("status_class", "2xx"),
             ]
         ),
         Some(1.0)
@@ -230,13 +231,13 @@ fn counts_throttled_requests_with_the_throttled_outcome() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_requests_total",
+            "vestibule_http_requests_total",
             &[
                 ("direction", "inbound"),
-                ("route_kind", "ingest"),
+                ("route_type", "ingest"),
                 ("project_id", "42"),
                 ("environment", "prod"),
-                ("outcome", "throttled"),
+                ("status_class", "4xx"),
             ]
         ),
         Some(1.0)
@@ -246,7 +247,7 @@ fn counts_throttled_requests_with_the_throttled_outcome() {
 #[test]
 fn buckets_ingest_items_by_environment_allowlist() {
     let (app, _upstream) = start_with(
-        "observability:\n  environment_label_allowlist: [dev]\nrate_limits:\n  max_buckets: 100\n",
+        "observability:\n  environment_label_allowlist: [dev]\nrate_limits:\n  max_buckets: 100\n  projects:\n    42: {}\n",
     );
 
     // One envelope with a dev item and a not-allowed production item.
@@ -271,7 +272,7 @@ fn buckets_ingest_items_by_environment_allowlist() {
     assert_eq!(
         metric_value(
             &samples,
-            "ingest_items_total",
+            "vestibule_ingest_items_total",
             &[
                 ("project_id", "42"),
                 ("environment", "dev"),
@@ -285,7 +286,7 @@ fn buckets_ingest_items_by_environment_allowlist() {
     assert_eq!(
         metric_value(
             &samples,
-            "ingest_items_total",
+            "vestibule_ingest_items_total",
             &[
                 ("project_id", "42"),
                 ("environment", "other"),
@@ -301,13 +302,13 @@ fn buckets_ingest_items_by_environment_allowlist() {
     assert_eq!(
         metric_value(
             &samples,
-            "http_requests_total",
+            "vestibule_http_requests_total",
             &[
                 ("direction", "inbound"),
-                ("route_kind", "ingest"),
+                ("route_type", "ingest"),
                 ("project_id", "42"),
                 ("environment", "dev"),
-                ("outcome", "accepted"),
+                ("status_class", "2xx"),
             ]
         ),
         Some(1.0)
@@ -329,8 +330,8 @@ fn counts_upstream_delivery_and_batch_items() {
     support::wait_until(|| {
         metric_value(
             &scrape_metrics(&app),
-            "upstream_requests_total",
-            &[("outcome", "success")],
+            "vestibule_upstream_requests_total",
+            &[("status_class", "2xx")],
         ) == Some(1.0)
     });
 
@@ -338,20 +339,20 @@ fn counts_upstream_delivery_and_batch_items() {
     assert_eq!(
         metric_value(
             &samples,
-            "upstream_requests_total",
-            &[("outcome", "success")]
+            "vestibule_upstream_requests_total",
+            &[("status_class", "2xx")]
         ),
         Some(1.0)
     );
     assert_eq!(
-        metric_value(&samples, "upstream_batch_items", &[("outcome", "success")]),
+        metric_value(&samples, "vestibule_upstream_batch_items_count", &[]),
         Some(1.0)
     );
     assert_eq!(
         metric_value(
             &samples,
-            "upstream_request_duration_seconds_count",
-            &[("outcome", "success")],
+            "vestibule_upstream_request_duration_seconds_count",
+            &[("status_class", "2xx")],
         ),
         Some(1.0)
     );
@@ -372,13 +373,15 @@ fn reports_queue_saturation_gauges_while_batches_wait() {
 
     support::wait_until(|| {
         let samples = scrape_metrics(&app);
-        metric_value(&samples, "queue_items", &[]) >= Some(1.0)
-            && metric_value(&samples, "queue_bytes", &[]) >= Some(1.0)
+        metric_value(&samples, "vestibule_queue_items", &[]) >= Some(1.0)
+            && metric_value(&samples, "vestibule_queue_bytes", &[]) >= Some(1.0)
     });
 
     let samples = scrape_metrics(&app);
-    assert!(metric_value(&samples, "queue_segments", &[]).unwrap_or(0.0) >= 1.0);
-    assert!(metric_value(&samples, "queue_oldest_age_seconds", &[]).unwrap_or(0.0) >= 0.0);
+    assert!(metric_value(&samples, "vestibule_queue_segments", &[]).unwrap_or(0.0) >= 1.0);
+    assert!(
+        metric_value(&samples, "vestibule_queue_oldest_age_seconds", &[]).unwrap_or(0.0) >= 0.0
+    );
 }
 
 #[test]
@@ -408,7 +411,11 @@ fn counts_ttl_expired_drops() {
 
     // `max_age` is 1s and the TTL check is strict, so wait for a margin.
     support::wait_until(|| {
-        metric_value(&scrape_metrics(&app), "queue_oldest_age_seconds", &[]) >= Some(1.1)
+        metric_value(
+            &scrape_metrics(&app),
+            "vestibule_queue_oldest_age_seconds",
+            &[],
+        ) >= Some(1.1)
     });
 
     upstream.set_response(UpstreamResponse::ok("upstream body"));
@@ -416,8 +423,8 @@ fn counts_ttl_expired_drops() {
     support::wait_until(|| {
         metric_value(
             &scrape_metrics(&app),
-            "queue_dropped_total",
-            &[("reason", "expired")],
+            "vestibule_queue_dropped_total",
+            &[("reason", "ttl")],
         ) >= Some(1.0)
     });
 }
@@ -452,7 +459,7 @@ fn counts_overflow_evicted_drops() {
     support::wait_until(|| {
         metric_value(
             &scrape_metrics(&app),
-            "queue_dropped_total",
+            "vestibule_queue_dropped_total",
             &[("reason", "overflow")],
         ) >= Some(1.0)
     });
@@ -484,16 +491,19 @@ fn upstream_healthy_gauge_tracks_the_health_state() {
     let app = support::start_service(&config);
 
     let samples = scrape_metrics(&app);
-    assert_eq!(metric_value(&samples, "upstream_healthy", &[]), Some(1.0));
+    assert_eq!(
+        metric_value(&samples, "vestibule_upstream_healthy", &[]),
+        Some(1.0)
+    );
 
     upstream.set_response(UpstreamResponse::with_status(503));
     support::wait_until(|| {
-        metric_value(&scrape_metrics(&app), "upstream_healthy", &[]) == Some(0.0)
+        metric_value(&scrape_metrics(&app), "vestibule_upstream_healthy", &[]) == Some(0.0)
     });
 
     upstream.set_response(UpstreamResponse::ok("recovered"));
     support::wait_until(|| {
-        metric_value(&scrape_metrics(&app), "upstream_healthy", &[]) == Some(1.0)
+        metric_value(&scrape_metrics(&app), "vestibule_upstream_healthy", &[]) == Some(1.0)
     });
 }
 
@@ -522,7 +532,7 @@ fn config_reload_success_gauge_tracks_reload_outcomes() {
 
     let samples = scrape_metrics(&app);
     assert_eq!(
-        metric_value(&samples, "config_reload_success", &[]),
+        metric_value(&samples, "vestibule_config_reload_success", &[]),
         Some(1.0)
     );
 
@@ -534,7 +544,11 @@ fn config_reload_success_gauge_tracks_reload_outcomes() {
         .expect("POST /reload");
     assert_eq!(response.status().as_u16(), 400);
     support::wait_until(|| {
-        metric_value(&scrape_metrics(&app), "config_reload_success", &[]) == Some(0.0)
+        metric_value(
+            &scrape_metrics(&app),
+            "vestibule_config_reload_success",
+            &[],
+        ) == Some(0.0)
     });
 
     // A successful reload restores it to 1.
@@ -555,6 +569,93 @@ fn config_reload_success_gauge_tracks_reload_outcomes() {
         .expect("POST /reload");
     assert_eq!(response.status().as_u16(), 200);
     support::wait_until(|| {
-        metric_value(&scrape_metrics(&app), "config_reload_success", &[]) == Some(1.0)
+        metric_value(
+            &scrape_metrics(&app),
+            "vestibule_config_reload_success",
+            &[],
+        ) == Some(1.0)
     });
+}
+
+/// The `project_id` label cardinality is bounded (spec story 37 extended to
+/// `project_id`): only projects configured in `rate_limits.projects` keep
+/// their own label value; every unknown id is bucketed as `"other"`, so
+/// unauthenticated clients cannot grow the series maps without bound.
+#[test]
+fn bounds_the_project_id_label_cardinality() {
+    // Project 1 is configured; 2..=30 are not.
+    let (app, _upstream) = start_with("rate_limits:\n  projects:\n    1: {}\n");
+
+    // Requests for many distinct unknown project ids.
+    for id in 2..=31 {
+        let response = post_ingest(&app, &format!("/api/{id}/envelope/"), envelope("prod"));
+        assert_eq!(response.status().as_u16(), 201);
+    }
+    // The configured project keeps its own label.
+    let response = post_ingest(&app, "/api/1/envelope/", envelope("prod"));
+    assert_eq!(response.status().as_u16(), 201);
+
+    let samples = scrape_metrics(&app);
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_http_requests_total",
+            &[
+                ("direction", "inbound"),
+                ("route_type", "ingest"),
+                ("project_id", "1"),
+                ("environment", "prod"),
+                ("status_class", "2xx"),
+            ]
+        ),
+        Some(1.0),
+        "a configured project keeps its own label value"
+    );
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_http_requests_total",
+            &[
+                ("direction", "inbound"),
+                ("route_type", "ingest"),
+                ("project_id", "other"),
+                ("environment", "prod"),
+                ("status_class", "2xx"),
+            ]
+        ),
+        Some(30.0),
+        "every unknown project id is bucketed as other"
+    );
+    // No per-id series may exist for the unknown ids.
+    for id in 2..=31 {
+        assert_eq!(
+            metric_value(
+                &samples,
+                "vestibule_http_requests_total",
+                &[
+                    ("direction", "inbound"),
+                    ("route_type", "ingest"),
+                    ("project_id", &id.to_string()),
+                    ("environment", "prod"),
+                    ("status_class", "2xx"),
+                ]
+            ),
+            None,
+            "unknown project {id} must not get its own series"
+        );
+    }
+    assert_eq!(
+        metric_value(
+            &samples,
+            "vestibule_ingest_items_total",
+            &[
+                ("project_id", "other"),
+                ("environment", "prod"),
+                ("category", "event"),
+                ("action", "accepted"),
+            ]
+        ),
+        Some(30.0),
+        "the item counter follows the same bucketing"
+    );
 }
