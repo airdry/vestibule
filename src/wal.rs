@@ -723,8 +723,11 @@ fn read_frame_at(file: &mut File, offset: u64) -> Result<Option<Frame>, FrameErr
         ReadOutcome::Partial => return Err(FrameError::Incomplete),
         ReadOutcome::Full => {}
     }
-    let data_len = u32::from_le_bytes(header[..4].try_into().expect("4 header bytes")) as usize;
-    let stored_crc = u32::from_le_bytes(header[4..].try_into().expect("4 header bytes"));
+    // The header is a fixed-size array, so its halves are `[u8; 4]` by
+    // construction: no fallible conversion (and no panic arm) is needed.
+    let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
+    let data_len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+    let stored_crc = u32::from_le_bytes([c0, c1, c2, c3]);
 
     let mut data = vec![0_u8; data_len];
     match read_exact(file, &mut data) {
