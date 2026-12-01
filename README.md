@@ -91,6 +91,7 @@ The orchestrator must let that sequence finish: its termination grace period has
 Detailed documentation — every configuration key, rate-limit resolution rules, queue tuning, deployment recipes and troubleshooting — is planned. Until then:
 
 - [`GLOSSARY.md`](GLOSSARY.md) — the domain language used across the codebase and docs;
+- [`docs/architecture.md`](docs/architecture.md) — the two-cluster Kubernetes architecture with full-link mermaid diagrams;
 - [`docs/adr/`](docs/adr/) — architectural decisions (in-memory rate limiting, disk-backed queue, readiness independent of upstream health);
 - [`docs/release.md`](docs/release.md) — the GitHub Actions quality gates, image build and the approval-gated `ghcr.io` release process;
 - [`sample-apps/vestibule.yaml`](sample-apps/vestibule.yaml) — the reference configuration.
