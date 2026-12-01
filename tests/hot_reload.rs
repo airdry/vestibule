@@ -4,8 +4,11 @@
 
 mod support;
 
+use std::fs::hard_link;
+use std::io::Write as _;
 use std::net::TcpStream;
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
 
 use support::{
@@ -481,4 +484,83 @@ fn sigterm_shuts_down_gracefully_without_losing_accepted_payloads() {
         );
     }
     service.kill();
+}
+
+/// A Docker single-file bind mount, approximated with a hardlink: the
+/// config inode is reachable through two paths — the directory the watcher
+/// registers (`container_dir/config.yaml`) and a second, host-side
+/// directory (`host_dir/config.yaml`) an editor writes through. On a plain
+/// filesystem the parent-directory watch also receives the modify event
+/// (inotify propagates it to every parent of the inode), so this test
+/// cannot discriminate the fix by itself — the discriminating verification
+/// for the mount-boundary blindness is the Docker stand (ticket 39). What
+/// it does pin, through the public seam, is that an in-place edit of the
+/// shared inode triggers a debounced reload with no POST /reload and no
+/// SIGHUP, under the same inode-sharing conditions as the bind mount.
+#[test]
+fn an_in_place_edit_through_a_single_file_bind_mount_triggers_a_reload() {
+    let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));
+    let container_dir = tempdir();
+    let host_dir = tempdir();
+    let config_path = container_dir.join("config.yaml");
+    let yaml = config_yaml_for(
+        &upstream.url(),
+        ephemeral_port(),
+        ephemeral_port(),
+        &container_dir,
+        "",
+    );
+    std::fs::write(&config_path, &yaml).expect("write container-side config");
+    hard_link(&config_path, host_dir.join("config.yaml"))
+        // (import below)
+        .expect("hard-link the config inode (bind-mount emulation)");
+
+    let app = start_service_from_config(&config_path);
+    let reloads_before = status_document(&app.admin_url)["config"]["reloads"]
+        .as_u64()
+        .expect("reloads counter");
+
+    // Host-side in-place edit through the host path: same inode, host-side
+    // dentry — invisible to a parent-directory watch of the container path.
+    let edited = format!("{yaml}\n# edited through the host-side bind-mount path\n");
+    let mut host_file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(host_dir.join("config.yaml"))
+        .expect("open host-side config");
+    host_file
+        .write_all(edited.as_bytes())
+        .expect("write host-side edit");
+
+    support::wait_until_within(Duration::from_secs(10), || {
+        status_document(&app.admin_url)["config"]["reloads"].as_u64() > Some(reloads_before)
+    });
+}
+
+/// The watcher also watches the config file itself (ticket 39), and every
+/// reload reads that file — which surfaces as access events on the file
+/// watch. Access events must be ignored, or each reload would trigger the
+/// next one and the service would reload in a tight loop forever.
+#[test]
+fn the_watcher_does_not_reload_in_a_loop_from_its_own_config_reads() {
+    let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));
+    let queue_dir = tempdir();
+    let (app, config_path) = start_with_config(&upstream.url(), &queue_dir, "");
+    let _ = config_path;
+
+    let reloads_at_start = status_document(&app.admin_url)["config"]["reloads"]
+        .as_u64()
+        .expect("reloads counter");
+
+    // Several debounce windows pass with no edits at all: the only events
+    // the watcher can see are the access events of the reloads themselves.
+    thread::sleep(Duration::from_secs(3));
+
+    let reloads_after = status_document(&app.admin_url)["config"]["reloads"]
+        .as_u64()
+        .expect("reloads counter");
+    assert_eq!(
+        reloads_after, reloads_at_start,
+        "access events from the reload's own config reads must not trigger reloads"
+    );
 }

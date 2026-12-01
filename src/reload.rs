@@ -188,11 +188,25 @@ impl ConfigWatcher {
             // reload indefinitely. Events arriving in waves more than one
             // window apart legitimately reload twice — reload is idempotent,
             // so that is harmless.
+            //
+            // Access events are ignored: the reload itself reads the config
+            // file, and through the file watch (ticket 39) every read
+            // surfaces as an access event — reacting to them would make each
+            // reload trigger the next one, an endless reload loop (observed
+            // on Linux inotify through a Docker bind mount).
             tokio::select! {
                 _ = shutdown.changed() => return,
                 event = events_rx.recv() => {
-                    if event.is_none() {
-                        return;
+                    let event = match event {
+                        Some(Ok(event)) => event,
+                        Some(Err(error)) => {
+                            crate::log_warn!("reload", "config watch event failed: {error}");
+                            continue;
+                        }
+                        None => return,
+                    };
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                        continue;
                     }
                     let deadline = tokio::time::Instant::now() + self.debounce;
                     loop {
@@ -209,10 +223,23 @@ impl ConfigWatcher {
     }
 }
 
-/// Starts a filesystem watcher on the config file's parent directory,
-/// forwarding events into `events`. Only the parent directory is watched:
-/// Kubernetes `ConfigMap` updates atomically swap the `..data` symlink in
-/// the mount root, which surfaces as events there.
+/// Starts a filesystem watcher for config hot-reloads, forwarding events
+/// into `events`. Two registrations:
+///
+/// - the config file's parent directory: Kubernetes `ConfigMap` updates
+///   atomically swap the `..data` symlink in the mount root, which
+///   surfaces as events there;
+/// - the config file itself: through a Docker single-file bind mount the
+///   container-side parent directory is a different inode than the host
+///   directory, so host-side in-place edits never surface as parent-dir
+///   events — but the file's inode is shared across the mount, and its
+///   modify events reach the file watch.
+///
+/// The file watch is best-effort: failing to register it must not kill the
+/// parent-directory watch, which the Kubernetes deployment shape relies
+/// on. Rename-replacement of the file (editors' atomic save) re-points the
+/// path at a new inode that a single-file bind mount never sees anyway —
+/// that limitation is a Docker mount semantic, not a watcher bug.
 ///
 /// The returned watcher must be kept alive to keep receiving events.
 fn watch_directory(
@@ -225,6 +252,13 @@ fn watch_directory(
         .unwrap_or_else(|| Path::new("."));
     let mut watcher = notify::recommended_watcher(events)?;
     watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
+    if let Err(error) = watcher.watch(config_path, notify::RecursiveMode::NonRecursive) {
+        crate::log_warn!(
+            "reload",
+            "failed to watch the config file itself; in-place edits through a \
+             single-file bind mount will not trigger reloads: {error}"
+        );
+    }
     Ok(watcher)
 }
 

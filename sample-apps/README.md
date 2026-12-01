@@ -391,13 +391,15 @@ as a *single file* (`./vestibule.yaml:/etc/vestibule/config.yaml:ro`). Docker
 pins the file's inode at container-create time:
 
 - **In-place edits work** (`cat > file`, `open("w")`, `dd conv=notrunc`): the
-  container shares the inode and sees the new bytes immediately. Note that as
-  of ticket 39 the file watcher does not yet fire through the single-file
-  mount — use `POST /reload` or `SIGHUP` after editing.
+  container shares the inode and sees the new bytes immediately, and the
+  watcher watches the config file's own inode, so the reload fires by itself
+  (verified: exactly one reload per in-place edit, no `POST /reload` needed).
 - **Rename-based edits do not** (`mv`, `rsync` without `--inplace`, `sed -i`,
   most editors' atomic save): the host path now points to a new inode the
-  container will never see. `docker compose up -d --force-recreate vestibule`
-  re-pins the mount (this restarts the process).
+  container will never see — the rename may fire one reload, but it re-reads
+  the old inode, and all further in-place edits on the new inode are
+  invisible. `docker compose up -d --force-recreate vestibule` re-pins the
+  mount (this restarts the process).
 
 Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
 supported by the parent-directory watcher.
