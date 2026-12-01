@@ -1,0 +1,29 @@
+# Chaos override for the sample stack: inserts Shopify Toxiproxy between
+# vestibule and its Upstream.
+#
+# Use together with the base file:
+#
+#   docker compose -f compose.yaml -f chaos-testing.yaml up -d --build
+#
+# (mise run sample-apps-chaos-up). The vestibule service is repointed at the
+# Toxiproxy proxy via the vestibule-chaos.yaml config mount; toxics are then
+# applied through the REST API published on 127.0.0.1:8474 (see
+# chaos-verify.sh / mise run sample-apps-chaos-verify). Without the override
+# the plain sample stack is untouched — chaos is strictly opt-in.
+
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    # The proxy definition (nginx:9090 -> nginx:8080) is loaded from the
+    # JSON config file, so the proxy exists as soon as the container starts.
+    command: ["-host", "0.0.0.0", "-port", "8474", "-config", "/etc/toxiproxy/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/etc/toxiproxy/toxiproxy.json:ro
+    ports:
+      - "127.0.0.1:8474:8474"
+
+  vestibule:
+    volumes:
+      # Replaces the base vestibule.yaml mount (same container target):
+      # upstream.url now goes through Toxiproxy.
+      - ./vestibule-chaos.yaml:/etc/vestibule/config.yaml:ro

@@ -92,3 +92,18 @@ run = "uv run traffic.py"
 description = "Stop the sample applications"
 dir = "sample-apps"
 run = "docker compose down"
+
+[tasks.sample-apps-chaos-up]
+description = "Start the sample stack with Toxiproxy network chaos (opt-in override)"
+dir = "sample-apps"
+run = "docker compose -f compose.yaml -f chaos-testing.yaml up -d --build"
+
+[tasks.sample-apps-chaos-down]
+description = "Stop the chaos sample stack"
+dir = "sample-apps"
+run = "docker compose -f compose.yaml -f chaos-testing.yaml down"
+
+[tasks.sample-apps-chaos-verify]
+description = "Verify queue accumulation under Upstream latency and self-drain after recovery"
+dir = "sample-apps"
+run = "uv run chaos-verify.py"

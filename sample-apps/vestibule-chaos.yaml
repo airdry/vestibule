@@ -1,0 +1,129 @@
+# vestibule configuration for the CHAOS sample stack.
+#
+# Identical to vestibule.yaml except that upstream.url points at the
+# Toxiproxy proxy (see toxiproxy.toml and chaos-testing.yaml) instead of at
+# the nginx service directly. This lets chaos-testing.yaml inject network
+# failures (latency, timeouts, connection resets) between vestibule and its
+# Upstream without touching the plain sample stack.
+#
+# The Compose override chaos-testing.yaml mounts this file at
+# /etc/vestibule/config.yaml inside the container.
+
+server:
+  data_plane_addr: "0.0.0.0:8080"
+  admin_addr: "0.0.0.0:8081"
+  shutdown_timeout: "30s"
+
+upstream:
+  # The Upstream path goes through Toxiproxy: vestibule -> toxiproxy:9090
+  # -> nginx:8080. Toxics applied to the `nginx` proxy delay or break this
+  # hop (test-only chaos injection).
+  url: "http://toxiproxy:9090"
+  timeout: "10s"
+  healthcheck:
+    path: "/upstream-healthcheck"
+    expected_statuses:
+      - 200
+    interval: "5s"
+    timeout: "2s"
+    unhealthy_threshold: 3
+    healthy_threshold: 2
+
+ingest:
+  success_status_code: 201
+  max_compressed_body_bytes: 10485760
+  max_decompressed_body_bytes: 52428800
+
+queue:
+  dir: "/var/lib/vestibule/queue"
+  max_bytes: 1073741824
+  segment_size_bytes: 16777216
+  max_age: "24h"
+  overflow_policy: drop_oldest
+  fsync_mode: periodic
+  fsync_interval: "200ms"
+
+batch:
+  max_items: 100
+  max_bytes: 10485760
+  flush_interval: "100ms"
+  workers: 4
+  max_requests_per_sec: 100
+
+rate_limits:
+  max_buckets: 10000
+  bucket_ttl: "10m"
+  defaults:
+    event:
+      rate: 5
+      burst: 10
+    transaction:
+      rate: 2
+      burst: 5
+    other:
+      rate: 10
+      burst: 20
+    environments:
+      preprod:
+        event:
+          rate: 10
+          burst: 20
+        transaction:
+          rate: 5
+          burst: 10
+      stage:
+        event:
+          rate: 5
+          burst: 10
+        transaction:
+          rate: 2
+          burst: 5
+      production:
+        event:
+          rate: 1
+          burst: 2
+        transaction:
+          rate: 1
+          burst: 2
+  projects:
+    1:
+      environments:
+        production:
+          event:
+            rate: 1
+            burst: 2
+          transaction:
+            rate: 1
+            burst: 2
+    2:
+      environments:
+        production:
+          event:
+            rate: 2
+            burst: 4
+          transaction:
+            rate: 1
+            burst: 2
+    3:
+      environments:
+        stage:
+          event:
+            rate: 20
+            burst: 40
+          transaction:
+            rate: 10
+            burst: 20
+        production:
+          event:
+            rate: 3
+            burst: 6
+          transaction:
+            rate: 2
+            burst: 4
+
+observability:
+  log_level: "debug"
+  environment_label_allowlist:
+    - preprod
+    - stage
+    - production

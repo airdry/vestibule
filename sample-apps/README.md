@@ -401,3 +401,36 @@ pins the file's inode at container-create time:
 
 Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
 supported by the parent-directory watcher.
+## Chaos: Upstream network latency via Toxiproxy (opt-in)
+
+`chaos-testing.yaml` is a Compose override that inserts Shopify Toxiproxy
+between vestibule and its Upstream (`vestibule -> toxiproxy:9090 -> nginx`).
+The plain sample stack is untouched; chaos is strictly opt-in:
+
+```bash
+mise run sample-apps-chaos-up      # stack + toxiproxy (proxy pre-configured)
+mise run sample-apps-traffic       # or any traffic you like
+mise run sample-apps-chaos-verify  # automated latency scenario (see below)
+mise run sample-apps-chaos-down    # back to nothing
+```
+
+Toxics are applied through the REST API published on `127.0.0.1:8474`
+(proxy name: `nginx`):
+
+```bash
+# 12s downstream latency (longer than the 10s upstream timeout and the 2s
+# healthcheck timeout -> passive failure):
+curl -X POST http://localhost:8474/proxies/nginx/toxics \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"chaos-latency","type":"latency","stream":"downstream","toxicity":1.0,"attributes":{"latency":12000}}'
+curl -X DELETE http://localhost:8474/proxies/nginx/toxics/chaos-latency
+```
+
+`mise run sample-apps-chaos-verify` (`chaos-verify.py`, a `uv run --script` script) asserts the core
+resilience contract end to end:
+
+1. under a 12s latency toxic, SDK-facing ingestion stays fast (< 2s) while
+   the disk Ingestion Queue accumulates (`vestibule_queue_items` grows) and
+   `Upstream Health` flips to Unhealthy;
+2. after removing the toxic, the queue drains back to zero **by itself** —
+   no restart, no manual action — and `Upstream Health` recovers.
