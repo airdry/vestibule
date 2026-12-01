@@ -53,6 +53,38 @@ the image still builds.
 
 Nothing reaches `ghcr.io` from a pull request.
 
+## Vulnerability scan gate
+
+Every image the pipeline builds — the unpublished CI build and the one about
+to be pushed to GHCR — is scanned with [Trivy](https://trivy.dev)
+(`aquasecurity/trivy-action@v0.36.0`) before the workflow finishes.
+
+- **What is scanned:** the local docker tarball the workflow just built
+  (`vestibule-image.tar`), via `trivy image --input` — no registry pull, and
+  the scanned bytes are exactly the bytes that would be published.
+- **Failing policy:** the gate fails the job on `CRITICAL` or `HIGH`
+  vulnerabilities (`vuln-type: os,library`) that have a fixed version
+  available (`ignore-unfixed`). It is a hard gate (`exit-code: 1`), not
+  advisory: a red scan blocks the merge-time image artifact from being
+  called green and blocks the push to GHCR before `docker/build-push-action`
+  runs.
+- **Report artifact:** the full JSON report is uploaded as
+  `trivy-report-sha-<sha>` (seven-day retention, uploaded even when the gate
+  fails) alongside the human-readable table in the job log.
+- **Database cache:** the Trivy vulnerability DB is cached by the action
+  (daily cache key), so repeated runs skip the download.
+
+### Triaging a finding
+
+1. **Fix** — bump the dependency or base image so the fixed version lands in
+   the image; this is the default answer.
+2. **Pin** — constrain the version in `Cargo.toml`/`Dockerfile` until the fix
+   is available.
+3. **Waive** — only as a last resort: add a commented entry to a checked-in
+   `.trivyignore` at the repo root (CVE id plus the reason and a review date).
+   There is no blanket severity downgrade or ignore-unfixed-everything
+   switch in the workflows.
+
 ## Releasing
 
 The published artifact is the container image `ghcr.io/airdry/vestibule`, tagged

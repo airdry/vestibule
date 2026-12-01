@@ -141,18 +141,71 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Two exporters in one build: the registry (the public package) and a local
-      # tarball that is attached to the GitHub Release for download without a
-      # registry login.
-      - name: Build and push
+      # Two-phase publish: the tarball is built first, scanned for
+      # vulnerabilities, and only a clean image is pushed to the registry.
+      # The scan consumes the local tarball — the scanned bytes are exactly
+      # the bytes that would be published, with no registry pull. All three
+      # steps share the publish condition, so an already-published version
+      # that is skipped is neither scanned nor pushed.
+      - name: Build image tarball
         if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
         uses: docker/build-push-action@v7
         with:
           context: .
+          push: false
+          outputs: type=docker,dest=${{ runner.temp }}/vestibule-image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The JSON report is produced first (exit 0) so it lands as an
+      # artifact even when the gate below fails; the gate fails the job on
+      # CRITICAL/HIGH findings with a fixed version available, blocking the
+      # push to GHCR. Suppressing a finding is only allowed via a
+      # checked-in, commented .trivyignore entry.
+      - name: Scan image for vulnerabilities (report)
+        if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/vestibule-image.tar
+          format: json
+          output: ${{ runner.temp }}/trivy-report.json
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          cache: true
+
+      - name: Scan image for vulnerabilities (gate)
+        if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          input: ${{ runner.temp }}/vestibule-image.tar
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          cache: true
+
+      - name: Upload vulnerability report
+        if: ${{ !cancelled() && (inputs.force || steps.exists.outputs.published == 'false') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-report-sha-${{ github.sha }}
+          path: ${{ runner.temp }}/trivy-report.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Push image
+        if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
-          outputs: |
-            type=registry
-            type=docker,dest=${{ runner.temp }}/vestibule-image.tar
+          outputs: type=registry
           labels: |
             org.opencontainers.image.title=vestibule
             org.opencontainers.image.description=HTTP rate-limiting and buffering proxy for self-hosted Sentry
