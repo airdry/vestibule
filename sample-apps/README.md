@@ -398,8 +398,11 @@ pins the file's inode at container-create time:
   most editors' atomic save): the host path now points to a new inode the
   container will never see — the rename may fire one reload, but it re-reads
   the old inode, and all further in-place edits on the new inode are
-  invisible. `docker compose up -d --force-recreate vestibule` re-pins the
-  mount (this restarts the process).
+  invisible. Worse, the unlink kills the watcher's file watch (the watched
+  inode is gone), so even later in-place edits fire nothing until
+  `docker compose up -d --force-recreate vestibule` re-pins the mount (this
+  restarts the process). Rule of thumb: pick one edit style — in-place — and
+  stick to it for the lifetime of the container.
 
 Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
 supported by the parent-directory watcher.
