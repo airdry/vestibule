@@ -360,3 +360,44 @@ trivy image --scanners vuln --ignore-unfixed \
 trivy image --scanners vuln --ignore-unfixed \
   vestibule-sample-apps-fiber:latest
 ```
+
+## Hot reload: editing `vestibule.yaml` without a restart
+
+vestibule reloads its configuration at runtime (see ticket 07 in the local
+issue tracker): rate limits, `upstream.healthcheck`, `batch`, `queue.max_age`,
+`ingest.success_status_code` and `observability.log_level` apply live;
+`server.*` addresses and `queue.dir` are startup-only and are refused with a
+warning. Invalid YAML is rejected — the previous valid configuration keeps
+serving.
+
+How to trigger a reload while the stack is running:
+
+```bash
+# edit sample-apps/vestibule.yaml on the host, then either wait for the
+# file watcher (200 ms debounce) or force it:
+curl -X POST http://localhost:8081/reload   # 200 = applied, 400 = rejected
+kill -HUP $(docker inspect --format '{{.State.Pid}}' vestibule-sample-apps-vestibule-1)
+
+# observe:
+curl -s http://localhost:8081/status | jq .config   # reloads / version / last_reload_error
+curl -s http://localhost:8081/metrics | grep config_reload_success
+```
+
+A successful reload logs nothing; use `/status` `config.reloads` as the signal.
+Rejections log a `warn` and flip `config_reload_success` to `0`.
+
+**Docker bind-mount caveat (ticket 39).** The Compose file mounts the config
+as a *single file* (`./vestibule.yaml:/etc/vestibule/config.yaml:ro`). Docker
+pins the file's inode at container-create time:
+
+- **In-place edits work** (`cat > file`, `open("w")`, `dd conv=notrunc`): the
+  container shares the inode and sees the new bytes immediately. Note that as
+  of ticket 39 the file watcher does not yet fire through the single-file
+  mount — use `POST /reload` or `SIGHUP` after editing.
+- **Rename-based edits do not** (`mv`, `rsync` without `--inplace`, `sed -i`,
+  most editors' atomic save): the host path now points to a new inode the
+  container will never see. `docker compose up -d --force-recreate vestibule`
+  re-pins the mount (this restarts the process).
+
+Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
+supported by the parent-directory watcher.
