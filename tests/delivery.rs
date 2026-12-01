@@ -455,3 +455,73 @@ fn a_single_envelope_record_is_flushed_after_flush_interval() {
     );
     assert!(String::from_utf8_lossy(&request.body).contains("\"single\""));
 }
+
+/// Regression test for the chaos-found stall (ticket 40): when the worker
+/// job channel saturates (a slow Upstream plus a burst of distinct-
+/// credential records sealed on one flush tick), the dispatcher must apply
+/// backpressure instead of dropping jobs — the queue must drain completely
+/// and every record must be delivered exactly once.
+#[test]
+fn a_saturated_job_channel_never_drops_records_or_stalls_the_queue() {
+    // One slow worker: each delivery attempt occupies the worker long
+    // enough for sealed jobs to overflow the 64-slot job channel.
+    let upstream = MockUpstream::start(
+        UpstreamResponse::ok("upstream body").with_latency(Duration::from_millis(50)),
+    );
+    let config = support::config_yaml_with(
+        &upstream.url(),
+        support::ephemeral_port(),
+        support::ephemeral_port(),
+        "batch:\n\
+         \x20 max_items: 1000\n\
+         \x20 max_bytes: 10485760\n\
+         \x20 flush_interval: 50ms\n\
+         \x20 workers: 1\n\
+         \x20 max_requests_per_sec: 1000\n",
+    );
+    let app = support::start_service(&config);
+    support::wait_until_health(&app, true);
+
+    // 100 records with distinct credentials: 100 merge groups sealed across
+    // flush ticks produce far more jobs than the 64-slot channel holds.
+    for index in 0..100 {
+        ingest_envelope_with_auth_and_key(
+            &app,
+            &format!("saturated-{index:03}"),
+            &format!("key-{index:03}"),
+            &format!("Sentry sentry_key=key-{index:03}, sentry_version=7"),
+        );
+    }
+
+    // The Upstream recovers (responses become instant): every record must
+    // reach the mock Upstream, exactly once, and the queue checkpoint must
+    // catch up (queue drained to zero).
+    upstream.set_response(UpstreamResponse::ok("upstream body"));
+    support::wait_until_within(Duration::from_secs(30), || {
+        let delivered = delivered_bodies(&upstream);
+        (0..100).all(|index| delivered.contains(&format!("saturated-{index:03}")))
+    });
+
+    let delivered = delivered_bodies(&upstream);
+    for index in 0..100 {
+        let needle = format!("saturated-{index:03}");
+        assert_eq!(
+            delivered.matches(&needle).count(),
+            1,
+            "{needle} must be delivered exactly once"
+        );
+    }
+    support::wait_until_within(Duration::from_secs(10), || {
+        support::queue_items_at(&app.admin_url) == Some(0.0)
+    });
+}
+
+/// All non-probe request bodies recorded by the mock Upstream, concatenated.
+fn delivered_bodies(upstream: &MockUpstream) -> String {
+    upstream
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path != support::PROBE_PATH)
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect()
+}
