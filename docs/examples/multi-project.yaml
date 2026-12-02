@@ -1,0 +1,95 @@
+# Multi-project / multi-environment: per-project and per-environment Rate
+# Limit Rules. Rule resolution is most-specific-first:
+# project + environment + category -> project + any environment + category
+# -> defaults + environment + category -> defaults + any environment +
+# category (docs/rate-limiting.md).
+
+server:
+  data_plane_addr: "0.0.0.0:8080"
+  admin_addr: "0.0.0.0:8081"
+  shutdown_timeout: "30s"
+
+upstream:
+  url: "http://sentry-nginx:80"
+  healthcheck:
+    path: "/upstream-healthcheck"
+
+queue:
+  dir: "/var/lib/vestibule/queue"
+  max_bytes: 21474836480                   # 20 GiB
+  max_age: "24h"
+
+rate_limits:
+  defaults:
+    event:
+      rate: 5
+      burst: 10
+    transaction:
+      rate: 2
+      burst: 5
+    other:
+      rate: 10
+      burst: 20
+    environments:
+      stage:
+        event:
+          rate: 5
+          burst: 10
+        transaction:
+          rate: 2
+          burst: 5
+      production:
+        event:
+          rate: 1
+          burst: 2
+        transaction:
+          rate: 1
+          burst: 2
+
+  # Project ids match the DSN path of each application.
+  projects:
+    # The checkout service: stricter in production, generous in staging.
+    1:
+      environments:
+        stage:
+          event:
+            rate: 20
+            burst: 40
+          transaction:
+            rate: 10
+            burst: 20
+        production:
+          event:
+            rate: 3
+            burst: 6
+          transaction:
+            rate: 2
+            burst: 4
+
+    # The internal admin tool: low volume, tight production limits.
+    2:
+      environments:
+        production:
+          event:
+            rate: 1
+            burst: 2
+          transaction:
+            rate: 1
+            burst: 2
+
+    # The mobile backend: high event volume, unlimited attachments.
+    3:
+      event:
+        rate: 15
+        burst: 30
+      other:
+        rate: 50
+        burst: 100
+
+observability:
+  log_level: "info"
+  # Only these values keep their own `environment` metric label; every
+  # other value maps to "other" to bound Prometheus cardinality.
+  environment_label_allowlist:
+    - stage
+    - production

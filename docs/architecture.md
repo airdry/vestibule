@@ -24,7 +24,7 @@ graph TB
 
             VESTSVC["Service: vestibule<br/>ClusterIP :8080"]
 
-            subgraph VEST["⚙️ vestibule (Deployment)"]
+            subgraph VEST["⚙️ vestibule (StatefulSet)"]
                 DP["Data Plane :8080<br/>Ingestion Route inspection<br/>+ rate limiting"]
                 AP["Admin Plane :8081<br/>/healthz /readyz<br/>/metrics /status /reload"]
                 DWP["Delivery Worker Pool<br/>batched, gzip, health-gated"]
@@ -151,6 +151,11 @@ graph TB
 | Graceful shutdown | `terminationGracePeriodSeconds` **must exceed** the hot-reloadable `shutdown_timeout` plus the final queue fsync, or `SIGKILL` can cut the final sync short | `VEST` |
 | Upstream Health | active `GET /upstream-healthcheck` probes from the Health Prober to the Sentry cluster, plus passive delivery failures | `HP` → `ELB` |
 
+The workload is drawn as a **StatefulSet** (preferred: a per-pod PVC keeps
+the Ingestion Queue across rescheduling). A plain Deployment also works
+when the queue volume outlives the pod — see
+[Deployment → StatefulSet is preferred](deployment.md#statefulset-is-preferred-deployment-also-works).
+
 ## One Envelope through the system
 
 The walk below references the nodes of the topology diagram and follows a
@@ -222,6 +227,29 @@ sequenceDiagram
    `clickhouse` (`CH`). Browser/UI traffic to `sentry.example.com` reaches
    Sentry (web) through the ELB and nginx and never passes through
    `vestibule`.
+
+## Request lifecycle
+
+The stages every request passes through, with the design decision behind
+each. The sequence diagram above shows the happy path for one Envelope;
+this is the complete map, including the branches.
+
+| # | Stage | What happens | Decision |
+|---|---|---|---|
+| 1 | **Route classification** | The Data Plane matches the path: `/api/{project_id}/...` (positive numeric id) or `/api/store/` is an Ingestion Route; everything else is Pass-Through Traffic forwarded to the Upstream untouched. | — |
+| 2 | **Body capture** | The body is read with the compressed-size limit enforced up front (`413` past it), then decompressed (`gzip`, `deflate`, `br`) with a decompressed-size cap; corrupt or unsupported encodings fail open and the raw bytes are preserved. | — |
+| 3 | **Codec parse** | The payload is parsed into an Envelope (or a legacy store event); each Item is classified `event` / `transaction` / `other` with its environment. | — |
+| 4 | **Rate limiting** | Each Item is checked against the most specific Rate Limit Rule (project → environment → category → global default) in the in-memory token-bucket limiter. | [ADR-0001](adr/0001-local-in-memory-rate-limiting.md) |
+| 5 | **Acknowledge or throttle** | All items allowed → the original bytes are appended to the queue and the SDK gets `201` immediately. Some throttled → the throttled items are stripped, a valid rebuilt envelope is queued, the SDK gets `201` + `X-Sentry-Rate-Limits`. All throttled → `429` + `X-Sentry-Rate-Limits` + `Retry-After`, nothing queued. | — |
+| 6 | **Durable queue** | The record (route, auth metadata, payload) is appended to the WAL segment with the configured fsync policy; only then is the SDK acknowledged. | [ADR-0002](adr/0002-async-disk-backed-ingestion-queue.md) |
+| 7 | **Batch & deliver** | Delivery workers claim records, merge `/envelope/` records sharing one `(route, credentials)` key into a gzip batch, and POST to the Upstream — gated on Upstream Health, with exponential backoff on transient failures and a bounded drain rate. | [ADR-0002](adr/0002-async-disk-backed-ingestion-queue.md) |
+| 8 | **Checkpoint** | After confirmed delivery of a contiguous prefix, the Checkpoint advances atomically; uncommitted claims replay at-least-once after a restart. | [ADR-0002](adr/0002-async-disk-backed-ingestion-queue.md) |
+| 9 | **Health gating** | Active probes (`GET /upstream-healthcheck`) plus passive delivery failures drive Upstream Health with hysteresis; while `Unhealthy`, delivery holds and the queue absorbs traffic — ingestion is unaffected. | [ADR-0003](adr/0003-readiness-independent-of-upstream-health.md) |
+
+Operational detail for each stage — the exact response contract, the WAL
+frame layout, the retry policy — lives in
+[rate limiting](rate-limiting.md), [the queue](queue.md) and
+[operations](operations.md).
 
 ## Source fidelity and pruning plan
 
