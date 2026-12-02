@@ -1,0 +1,61 @@
+name: "Trivy image scan"
+description: >-
+  Scans a local docker image tarball with Trivy: produces the JSON report
+  (exit 0, so it lands as an artifact even when the gate fails), gates the
+  job on CRITICAL/HIGH findings that have a fixed version available
+  (exit 1), and uploads the report artifact even when the gate fails.
+  Suppression policy lives in the checked-in, commented `.trivyignore`.
+
+inputs:
+  tarball:
+    description: "Path to the docker image tarball to scan"
+    required: true
+  report:
+    description: "Path to write the JSON report to"
+    required: true
+  artifact:
+    description: "Name of the uploaded report artifact"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    # The JSON report is produced first (exit 0) so it lands as an
+    # artifact even when the gate below fails.
+    - name: Scan for vulnerabilities (report)
+      uses: aquasecurity/trivy-action@v0.36.0
+      with:
+        scan-type: image
+        input: ${{ inputs.tarball }}
+        format: json
+        output: ${{ inputs.report }}
+        exit-code: '0'
+        ignore-unfixed: true
+        vuln-type: os,library
+        severity: CRITICAL,HIGH
+        cache: true
+
+    # The gate fails the job on CRITICAL/HIGH findings with a fixed
+    # version available, blocking everything that comes after it.
+    - name: Scan for vulnerabilities (gate)
+      uses: aquasecurity/trivy-action@v0.36.0
+      with:
+        scan-type: image
+        input: ${{ inputs.tarball }}
+        format: table
+        exit-code: '1'
+        ignore-unfixed: true
+        vuln-type: os,library
+        severity: CRITICAL,HIGH
+        cache: true
+
+    # Status check functions evaluate against the job status, so a failed
+    # gate step above still lets this run: the report survives the red gate.
+    - name: Upload vulnerability report
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ inputs.report }}
+        if-no-files-found: error
+        retention-days: 7

@@ -75,44 +75,15 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       # Vulnerability gate on the exact bytes that would be published: the
-      # scan consumes the local tarball (no registry pull). The JSON report
-      # is produced first (exit 0) so it lands as an artifact even when the
-      # gate below fails; the gate itself fails the job on CRITICAL/HIGH
-      # findings with a fixed version available. Suppressing a finding is
-      # only allowed via a checked-in, commented .trivyignore entry.
-      - name: Scan image for vulnerabilities (report)
-        uses: aquasecurity/trivy-action@v0.36.0
+      # scan consumes the local tarball (no registry pull). Report, gate and
+      # artifact upload live in the shared composite action (see release.yml
+      # for the digest proof that ties the tarball to the published image).
+      - name: Scan image for vulnerabilities
+        uses: ./.github/actions/trivy-scan
         with:
-          scan-type: image
-          input: ${{ runner.temp }}/vestibule-image.tar
-          format: json
-          output: ${{ runner.temp }}/trivy-report.json
-          exit-code: '0'
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          cache: true
-
-      - name: Scan image for vulnerabilities (gate)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          input: ${{ runner.temp }}/vestibule-image.tar
-          format: table
-          exit-code: '1'
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          cache: true
-
-      - name: Upload vulnerability report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: trivy-report-sha-${{ github.sha }}
-          path: ${{ runner.temp }}/trivy-report.json
-          if-no-files-found: error
-          retention-days: 7
+          tarball: ${{ runner.temp }}/vestibule-image.tar
+          report: ${{ runner.temp }}/trivy-report.json
+          artifact: trivy-report-sha-${{ github.sha }}
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v7

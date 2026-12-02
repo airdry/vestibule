@@ -60,14 +60,24 @@ to be pushed to GHCR — is scanned with [Trivy](https://trivy.dev)
 (`aquasecurity/trivy-action@v0.36.0`) before the workflow finishes.
 
 - **What is scanned:** the local docker tarball the workflow just built
-  (`vestibule-image.tar`), via `trivy image --input` — no registry pull, and
-  the scanned bytes are exactly the bytes that would be published.
+  (`vestibule-image.tar`), via `trivy image --input` — no registry pull. The
+  report, gate and report artifact live in the shared composite action
+  ([.github/actions/trivy-scan](../.github/actions/trivy-scan/)) used by CI
+  and Release alike. On the release path the published image *is* the
+  scanned one: the tarball is built once with the exact publish tags and
+  OCI labels, and the push step only loads that tarball and pushes its
+  tags — there is no second build that could produce different layers.
+- **Digest guarantee:** before publishing, the push step pushes the loaded
+  image to a disposable local registry and records the manifest digest the
+  tarball yields, then pushes the same tags to GHCR and requires the
+  manifest digests to match. A mismatch fails the job, so the registry
+  cannot serve an image that differs from the scanned one.
 - **Failing policy:** the gate fails the job on `CRITICAL` or `HIGH`
   vulnerabilities (`vuln-type: os,library`) that have a fixed version
   available (`ignore-unfixed`). It is a hard gate (`exit-code: 1`), not
   advisory: a red scan blocks the merge-time image artifact from being
-  called green and blocks the push to GHCR before `docker/build-push-action`
-  runs.
+  called green and blocks the push to GHCR and the digest check that
+  follows it.
 - **Report artifact:** the full JSON report is uploaded as
   `trivy-report-sha-<sha>` (seven-day retention, uploaded even when the gate
   fails) alongside the human-readable table in the job log.
@@ -100,10 +110,12 @@ git tag is required to publish.
 3. `Publish image to GHCR` waits for the `release` environment approval. Merging
    is not enough: a reviewer must approve the deployment before anything is
    pushed.
-4. After approval the image is pushed to `ghcr.io/airdry/vestibule` with the
-   version tags described below, the same image is attached as a `docker
-   load`-able tarball to a generated GitHub Release, and the run summary lists
-   the published tags.
+4. After approval the scanned tarball is loaded and its tags pushed to
+   `ghcr.io/airdry/vestibule` (with the digest check above verifying that
+   the registry serves exactly the scanned image), the same image is
+   attached as a `docker load`-able tarball to a generated GitHub Release,
+   and the run summary lists the published tags with their verified
+   digests.
 
 **A version is published once.** Every merge to `main` runs the workflow, so the
 `X.Y.Z` tag is checked against the registry first: when it already exists the
