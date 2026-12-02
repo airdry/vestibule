@@ -8,7 +8,7 @@
 # (mise run sample-apps-chaos-up). The vestibule service is repointed at the
 # Toxiproxy proxy via the vestibule-chaos.yaml config mount; toxics are then
 # applied through the REST API published on 127.0.0.1:8474 (see
-# chaos-verify.sh / mise run sample-apps-chaos-verify). Without the override
+# chaos-verify.py / mise run sample-apps-chaos-verify). Without the override
 # the plain sample stack is untouched — chaos is strictly opt-in.
 
 services:

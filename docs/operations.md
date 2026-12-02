@@ -129,7 +129,7 @@ reject it and keep the previous settings active.
 
 | Trigger | Behavior |
 |---|---|
-| File watcher | Watches the config file's parent directory (absorbing editor write patterns and atomic symlink swaps, e.g. Kubernetes ConfigMap updates) and debounces bursts of events. |
+| File watcher | Registers two watches and debounces bursts of events: the config file's parent directory (Kubernetes `ConfigMap` updates atomically swap the `..data` symlink) and the config file itself (Docker single-file bind mounts share the file's inode, so host-side in-place edits reach the watch). `Access` events are filtered out — they would make each reload trigger the next one. |
 | `SIGHUP` | Reloads immediately. |
 | `POST /reload` | Reloads synchronously; answers `200 {"status":"reloaded"}` or `400 {"error":"..."}` with the validation failure. |
 
@@ -147,10 +147,16 @@ After a reload:
 - the rate limiter's bucket table survives reloads (bounds and rules
   change, buckets do not reset).
 
-> **Docker bind-mount caveat**: editing a file *on the host* that is
-> bind-mounted into the container may not fire inode-based watch events
-> (a Docker mount semantic, not a watcher bug). Use `SIGHUP` or
-> `POST /reload` in that setup, or mount via Kubernetes ConfigMaps.
+> **Docker bind-mount edit style**: with a single-file bind mount, Docker
+> pins the file's inode at container-create time. **In-place edits**
+> (`cat > file`, `open("w")`, `dd conv=notrunc`) fire the file watch and
+> reload by themselves; **rename-based edits** (`mv`, `sed -i`, most
+> editors' atomic save) point the path at a new inode the container never
+> sees and kill the file watch. Pick one edit style — in-place — and
+> stick to it for the lifetime of the container. Kubernetes `ConfigMap`
+> mounts (atomic `..data` symlink swaps) are fully supported by the
+> parent-directory watch. See [sample-apps/README.md](../sample-apps/README.md#hot-reload-editing-vestibuleyaml-without-a-restart)
+> for the verified details.
 
 ## Graceful shutdown
 
@@ -207,4 +213,4 @@ meaningful for ingestion — the sample stack uses a dedicated
 | Reload rejected, `config.status: "reload-failed"` | YAML syntax or validation error in the edited file | Read `last_reload_error` from `GET /status` (or the `400` body of `POST /reload`); fix and reload again. Active settings are untouched meanwhile. |
 | Reload applied but nothing changed | The edited keys are startup-only | The reload logged a warning naming them; restart the process. See the per-key Reload column in the [configuration reference](configuration.md). |
 | Ingestion returns `413` | Body exceeds `ingest.max_compressed_body_bytes` (or the decompressed size exceeds `max_decompressed_body_bytes`) | Raise the limits, or find the SDK sending oversized payloads. |
-| Hot reload not triggering on host-edited bind mount | Docker bind-mount inode semantics | Use `SIGHUP` or `POST /reload`; see the caveat above. |
+| Hot reload not triggering on host-edited bind mount | The edit renamed the file (`mv`, `sed -i`, atomic save), re-pointing the mount path at a new inode and killing the file watch | Recreate the container (`docker compose up -d --force-recreate vestibule`) to re-pin the inode; then edit in place (`cat > file`). See the edit-style note above. |

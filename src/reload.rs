@@ -1,8 +1,10 @@
 //! Config hot-reload: the reload manager (atomic [`RuntimeSettings`]
-//! swaps) and its triggers — a parent-directory file watcher with
-//! debouncing (atomic Kubernetes `ConfigMap` symlink swaps included) and
-//! `SIGHUP`; the Admin Plane's `POST /reload` goes through the exact same
-//! [`ReloadManager::reload`] path.
+//! swaps) and its triggers — a file watcher with debouncing (two watches:
+//! the config file's parent directory for atomic Kubernetes `ConfigMap`
+//! symlink swaps, and the config file itself for in-place edits through
+//! Docker single-file bind mounts) and `SIGHUP`; the Admin Plane's
+//! `POST /reload` goes through the exact same [`ReloadManager::reload`]
+//! path.
 //!
 //! Startup-only fields (`server` listen addresses, `queue.dir`) cannot be
 //! applied after startup: changes are validated but only warned about,
@@ -149,9 +151,8 @@ impl ReloadManager {
     }
 }
 
-/// Watches the config file's parent directory (so both plain bind-mount
-/// writes and atomic symlink swaps are seen) and triggers debounced
-/// reloads.
+/// Watches the config file's parent directory and the config file itself
+/// (see [`watch_directory`]) and triggers debounced reloads.
 pub struct ConfigWatcher {
     manager: Arc<ReloadManager>,
     debounce: Duration,
@@ -167,7 +168,7 @@ impl ConfigWatcher {
     }
 
     /// Watches until shutdown is requested, reloading on (debounced)
-    /// directory changes.
+    /// config file or directory changes.
     async fn watch(&self, mut shutdown: ShutdownWatch) {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         // The watcher must outlive the loop: dropping it stops the events.

@@ -63,7 +63,12 @@ To exercise the full local stack (three Sentry-SDK applications reporting
 through `vestibule`), use the sample-apps tasks: `mise run sample-apps`
 (start), `mise run sample-apps-traffic` (generate traffic),
 `mise run sample-apps-logs` (follow logs), `mise run sample-apps-down`
-(stop).
+(stop). The full list — including the chaos-scenario tasks
+(`sample-apps-chaos-up`, `sample-apps-chaos-down`,
+`sample-apps-chaos-verify`) — lives in `mise.toml` (`mise run` lists
+them all) and is exercised in
+[`sample-apps/README.md`](sample-apps/README.md); treat those as the
+single source of truth rather than this enumeration.
 
 ## Pull requests
 

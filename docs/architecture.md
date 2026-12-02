@@ -120,7 +120,7 @@ graph TB
     class FASTAPI,FASTIFY,FIBER sdk
     class DP,AP,DWP,HP,CW,RL vestibule
     class PVC,PG,CH,KAFKA storage
-    class REDIS,MEMC cache
+    class REDIS cache
     class NGINX,RELAY,WEB,WORKER,SNUBA edge
     class ELB edge
     class VESTSVC,CM,PROM,KUBELET k8s

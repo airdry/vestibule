@@ -1,7 +1,7 @@
 # vestibule configuration for the CHAOS sample stack.
 #
 # Identical to vestibule.yaml except that upstream.url points at the
-# Toxiproxy proxy (see toxiproxy.toml and chaos-testing.yaml) instead of at
+# Toxiproxy proxy (see toxiproxy.json and chaos-testing.yaml) instead of at
 # the nginx service directly. This lets chaos-testing.yaml inject network
 # failures (latency, timeouts, connection resets) between vestibule and its
 # Upstream without touching the plain sample stack.
