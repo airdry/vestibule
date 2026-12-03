@@ -406,6 +406,27 @@ pins the file's inode at container-create time:
 
 Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
 supported by the parent-directory watcher.
+
+**Automated verification (ticket 45).** `mise run sample-apps-bind-mount-reload-verify`
+(`bind-mount-reload-verify.py`, a `uv run --script` script; needs the plain
+stack from `mise run sample-apps` and the Docker CLI) proves the in-place
+edit path end to end against the real single-file mount — the in-process
+hardlink test cannot, because on a plain filesystem the parent-directory
+watch sees the edit as well:
+
+1. the vestibule container is recreated so the mount is pinned to the current
+   host inode (a rename-based sync such as plain `rsync` leaves the container
+   pinned to the old inode);
+2. control: a sibling file created in the host config directory fires **no**
+   reload — host-side parent-directory events do not cross the mount boundary;
+3. an in-place append to `vestibule.yaml` on the host fires exactly one reload
+   by itself (no `POST /reload`, no `SIGHUP`, no container restart), the
+   counter then stays stable (no reload loop), and restoring the original
+   content in place fires exactly one more reload.
+
+The script restores `vestibule.yaml` byte for byte. Exit code 0 = the
+behavior holds; non-zero with a `FAIL:` message otherwise.
+
 ## Chaos: Upstream network latency via Toxiproxy (opt-in)
 
 `chaos-testing.yaml` is a Compose override that inserts Shopify Toxiproxy

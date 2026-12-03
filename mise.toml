@@ -107,3 +107,8 @@ run = "docker compose -f compose.yaml -f chaos-testing.yaml down"
 description = "Verify queue accumulation under Upstream latency and self-drain after recovery"
 dir = "sample-apps"
 run = "uv run chaos-verify.py"
+
+[tasks.sample-apps-bind-mount-reload-verify]
+description = "Verify that host-side in-place config edits reload through the single-file bind mount (opt-in, needs Docker)"
+dir = "sample-apps"
+run = "uv run bind-mount-reload-verify.py"
