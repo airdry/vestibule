@@ -4,7 +4,10 @@ name: Release
 # It runs when a pull request lands on main (and for `v*` tags and manual runs),
 # and always targets the version declared in Cargo.toml: the image tag and the
 # crate version cannot drift. Pushing the image additionally requires an approval
-# of the `release` environment, so nothing reaches GHCR unapproved.
+# of the `release` environment, so nothing reaches GHCR unapproved. The same
+# run publishes the Helm chart that deploys that image: the chart's
+# `appVersion` is kept equal to the image version and the chart is pushed to
+# GHCR as an OCI artifact and attached to the GitHub Release.
 
 on:
   push:
@@ -254,4 +257,124 @@ jobs:
             echo '```'
             echo "${{ steps.meta.outputs.taglist }}"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The chart follows the image: when the published version is not yet the
+  # chart's `appVersion`, the chart is bumped (appVersion, plus a minor
+  # chart version bump because the default image changed), committed back to
+  # main and published. Chart-only changes bump `version` by hand in their
+  # pull request (enforced by ci.yml) and are published by the next main push.
+  chart:
+    name: Publish Helm chart
+    needs: [gates, verify, publish]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/pkgs/container/charts%2Fvestibule
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+
+      - name: Install the pinned tools
+        uses: jdx/mise-action@v5
+
+      - name: Read the chart state
+        id: chart
+        run: |
+          python3 - "${{ needs.verify.outputs.version }}" <<'EOF' >> "$GITHUB_OUTPUT"
+          import sys, yaml
+          path = "charts/vestibule/Chart.yaml"
+          chart = yaml.safe_load(open(path))
+          image = sys.argv[1]
+          app = chart["appVersion"]
+          major, minor, patch = (int(x) for x in chart["version"].split("."))
+          if app != image:
+              # A new default image is a feature of the chart: minor bump.
+              version = f"{major}.{minor + 1}.0"
+          else:
+              version = chart["version"]
+          print(f"app={app}")
+          print(f"image={image}")
+          print(f"version={version}")
+          print(f"bump={'true' if app != image else 'false'}")
+          EOF
+
+      # Only a push to main carries the bump: a tag or a manual run publishes
+      # the chart exactly as committed, and the bump lands on the next main push.
+      - name: Commit the appVersion bump to main
+        if: steps.chart.outputs.bump == 'true' && github.ref == 'refs/heads/main'
+        run: |
+          python3 - "${{ steps.chart.outputs.version }}" "${{ steps.chart.outputs.image }}" <<'EOF'
+          import sys
+          version, image = sys.argv[1], sys.argv[2]
+          path = "charts/vestibule/Chart.yaml"
+          text = open(path).read()
+          import re
+          text = re.sub(r'(?m)^version: .*$', f'version: {version}', text)
+          text = re.sub(r'(?m)^appVersion: ".*"$', f'appVersion: "{image}"', text)
+          open(path, "w").write(text)
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add charts/vestibule/Chart.yaml
+          git commit -m "chore(chart): deploy vestibule ${{ steps.chart.outputs.image }} by default [skip ci]"
+          # The release approval may have taken minutes: rebase onto a main
+          # that may have moved instead of being rejected as non-fast-forward.
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Lint and unit-test the chart
+        run: |
+          mise run chart-lint
+          mise run chart-test
+
+      - name: Package the chart
+        run: helm package charts/vestibule --destination dist
+
+      - name: Log in to GHCR
+        run: helm registry login ghcr.io --username "${{ github.actor }}" --password "${{ secrets.GITHUB_TOKEN }}"
+
+      # Chart releases are immutable like image tags: an already-published
+      # version is left alone instead of being overwritten.
+      - name: Check whether the chart version is already published
+        id: exists
+        run: |
+          version="${{ steps.chart.outputs.version }}"
+          if helm show chart "oci://ghcr.io/${{ github.repository_owner }}/charts/vestibule" --version "$version" > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::chart $version is already published; nothing to push."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the chart to GHCR
+        if: steps.exists.outputs.published == 'false'
+        run: helm push dist/*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
+
+      - name: Attach the chart to the GitHub Release
+        run: |
+          gh release upload "v${{ needs.verify.outputs.version }}" dist/*.tgz --clobber \
+            || echo "::notice::release v${{ needs.verify.outputs.version }} has no assets entry point yet; the chart is on GHCR."
+
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report the published chart
+        run: |
+          {
+            echo "### Published Helm chart"
+            echo ""
+            echo '```'
+            echo "helm upgrade --install vestibule \"
+            echo "  oci://ghcr.io/${{ github.repository_owner }}/charts/vestibule --version ${{ steps.chart.outputs.version }}"
+            echo '```'
+            echo ""
+            echo "Deploys image \`${{ needs.verify.outputs.version }}\` by default."
           } >> "$GITHUB_STEP_SUMMARY"

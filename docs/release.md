@@ -9,9 +9,9 @@ the pinned tool versions in `mise.toml` are the single source of truth.
 
 | Workflow | File | Trigger | What it does |
 | --- | --- | --- | --- |
-| Quality gates | `quality-gates.yml` | Called by the two workflows below | Rust 1.100.0, `cargo-deny` 0.22.0 and `cargo-machete` 0.10.1 from `mise.toml`; runs `fmt-check`, `machete`, `deny`, `lint-test` |
-| CI | `ci.yml` | `pull_request` to `main`, `push` to `main`, manual | Runs the gates, then builds the production `Dockerfile` **without publishing** and uploads the image as a workflow artifact |
-| Release | `release.yml` | `push` to `main`, `v*` tags, manual | Reads the version from `Cargo.toml`, runs the gates, waits for approval of the `release` environment and pushes the image to GHCR (skipping versions that are already published) and creates a GitHub Release |
+| Quality gates | `quality-gates.yml` | Called by the two workflows below | Rust 1.100.0, `cargo-deny` 0.22.0, `cargo-machete` 0.10.1 and Helm 4.3.2 from `mise.toml`; runs `fmt-check`, `machete`, `deny`, `chart-lint`, `chart-test`, `lint-test` |
+| CI | `ci.yml` | `pull_request` to `main`, `push` to `main`, manual | Runs the gates, checks that a change under `charts/` bumps the chart version, then builds the production `Dockerfile` **without publishing** and uploads the image as a workflow artifact |
+| Release | `release.yml` | `push` to `main`, `v*` tags, manual | Reads the version from `Cargo.toml`, runs the gates, waits for approval of the `release` environment and pushes the image to GHCR (skipping versions that are already published), creates a GitHub Release and publishes the Helm chart (see below) |
 
 All runners are GitHub-hosted `ubuntu-26.04` (`x64`). Currency of every
 third-party action is a major-version pin, for example `actions/checkout@v7`.
@@ -158,6 +158,30 @@ suggest a moving major line that does not exist yet. Major tags start at `1`.
 The image carries the standard OCI labels (`source`, `revision`, `version`,
 `created`, `licenses`), so `org.opencontainers.image.revision` identifies the
 commit no matter which tag was pulled.
+
+### Helm chart
+
+The `Publish Helm chart` job runs after the image: when the published
+version is not yet the chart's `appVersion`, it sets `appVersion` to the
+image version, bumps the chart's minor `version` (the default image
+changed), commits both to `main` and publishes the chart. A chart-only
+change bumps `version` by hand in its pull request — CI rejects a change
+under `charts/` without one — and is published by the next push to
+`main`. Chart versions are immutable like image tags: an already-published
+version is never overwritten.
+
+The chart is published in two forms:
+
+- as an OCI artifact on GHCR, `oci://ghcr.io/airdry/charts/vestibule`
+  (public, no login required to pull):
+
+  ```bash
+  helm show values oci://ghcr.io/airdry/charts/vestibule --version 0.1.0
+  helm upgrade --install vestibule oci://ghcr.io/airdry/charts/vestibule --version 0.1.0
+  ```
+
+- as a `.tgz` attached to the GitHub Release of the image version it
+  deploys.
 
 ### Pulling the image
 

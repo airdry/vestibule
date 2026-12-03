@@ -24,6 +24,35 @@ jobs:
     name: Quality gates
     uses: ./.github/workflows/quality-gates.yml
 
+  chart-version:
+    name: Chart changes bump the chart version
+    # Chart releases are immutable: a published `X.Y.Z` never changes, so
+    # any change under charts/ must come with a new `version` in Chart.yaml.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compare the chart version with the base branch
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if git diff --quiet "$base" HEAD -- charts/; then
+            echo "No chart changes."
+            exit 0
+          fi
+          version() { python3 -c 'import sys,yaml; print(yaml.safe_load(open("charts/vestibule/Chart.yaml"))["version"])'; }
+          before=$(git show "$base:charts/vestibule/Chart.yaml" | python3 -c 'import sys,yaml; print(yaml.safe_load(sys.stdin)["version"])' 2>/dev/null || echo none)
+          after=$(version)
+          if [ "$before" = "$after" ]; then
+            echo "::error::charts/ changed but the chart version is still $after; bump \"version\" in charts/vestibule/Chart.yaml"
+            exit 1
+          fi
+          echo "Chart version $before -> $after."
+
   image:
     name: Build image (no publish)
     needs: gates

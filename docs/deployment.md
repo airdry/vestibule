@@ -89,11 +89,21 @@ For a production-shaped Compose deployment, the two details that matter:
 
 ## Kubernetes
 
-Kubernetes deployment is packaged as a **Helm chart** (StatefulSet with a
-PVC for the queue, ConfigMap for the hot-reloadable configuration, and
-the probe/grace-period wiring). It ships with the chart itself — see the
-chart's README once merged; this page will link the install command and
-the chart values reference then.
+Kubernetes deployment is packaged as a **Helm chart** in
+[`charts/vestibule/`](../charts/vestibule/README.md): a StatefulSet (or
+Deployment) with a PVC for the queue, a ConfigMap for the
+hot-reloadable configuration, the probe/grace-period wiring and an
+optional `ServiceMonitor`. Install it from GHCR:
+
+```bash
+helm upgrade --install vestibule oci://ghcr.io/airdry/charts/vestibule --version 0.1.0 \
+  --namespace vestibule --create-namespace \
+  --set priorityClassName=ingestion-critical \
+  --set config.data.upstream.url=http://sentry-nginx.sentry.svc.cluster.local:80
+```
+
+The chart's README documents every value; the rest of this page
+explains the operational contracts the chart encodes.
 
 ### StatefulSet is preferred; Deployment also works
 
