@@ -498,30 +498,38 @@ fn a_saturated_job_channel_never_drops_records_or_stalls_the_queue() {
     // catch up (queue drained to zero).
     upstream.set_response(UpstreamResponse::ok("upstream body"));
     support::wait_until_within(Duration::from_secs(30), || {
-        let delivered = delivered_bodies(&upstream);
-        (0..100).all(|index| delivered.contains(&format!("saturated-{index:03}")))
+        delivered_credentials(&upstream).len() >= 100
     });
 
-    let delivered = delivered_bodies(&upstream);
-    for index in 0..100 {
-        let needle = format!("saturated-{index:03}");
-        assert_eq!(
-            delivered.matches(&needle).count(),
-            1,
-            "{needle} must be delivered exactly once"
-        );
-    }
+    // Exactly-once, per record: credentials are the record identity (each
+    // record here carries a distinct `X-Sentry-Auth`, and records with
+    // distinct credentials never merge), so the delivered credentials must
+    // be the expected multiset — every record once, none lost or duplicated.
+    let mut delivered = delivered_credentials(&upstream);
+    let mut expected: Vec<String> = (0..100)
+        .map(|index| format!("Sentry sentry_key=key-{index:03}, sentry_version=7"))
+        .collect();
+    delivered.sort();
+    expected.sort();
+    assert_eq!(
+        delivered, expected,
+        "every record must be delivered exactly once"
+    );
     support::wait_until_within(Duration::from_secs(10), || {
         support::queue_items_at(&app.admin_url) == Some(0.0)
     });
 }
 
-/// All non-probe request bodies recorded by the mock Upstream, concatenated.
-fn delivered_bodies(upstream: &MockUpstream) -> String {
-    upstream
-        .recorded_requests()
+/// The `X-Sentry-Auth` credential of every non-probe request recorded by the
+/// mock Upstream, one entry per delivered record.
+fn delivered_credentials(upstream: &MockUpstream) -> Vec<String> {
+    support::non_probe_requests(upstream)
         .into_iter()
-        .filter(|request| request.path != support::PROBE_PATH)
-        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .map(|request| {
+            request
+                .header("x-sentry-auth")
+                .expect("delivered requests carry the record's X-Sentry-Auth")
+                .to_owned()
+        })
         .collect()
 }

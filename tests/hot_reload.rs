@@ -8,7 +8,6 @@ use std::fs::hard_link;
 use std::io::Write as _;
 use std::net::TcpStream;
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use support::{
@@ -486,19 +485,22 @@ fn sigterm_shuts_down_gracefully_without_losing_accepted_payloads() {
     service.kill();
 }
 
-/// A Docker single-file bind mount, approximated with a hardlink: the
-/// config inode is reachable through two paths — the directory the watcher
-/// registers (`container_dir/config.yaml`) and a second, host-side
-/// directory (`host_dir/config.yaml`) an editor writes through. On a plain
-/// filesystem the parent-directory watch also receives the modify event
-/// (inotify propagates it to every parent of the inode), so this test
-/// cannot discriminate the fix by itself — the discriminating verification
-/// for the mount-boundary blindness is the Docker stand (ticket 39). What
-/// it does pin, through the public seam, is that an in-place edit of the
-/// shared inode triggers a debounced reload with no POST /reload and no
-/// SIGHUP, under the same inode-sharing conditions as the bind mount.
+/// Characterization test (not a regression test for the fix): a Docker
+/// single-file bind mount, approximated with a hardlink — the config inode
+/// is reachable through two paths, the directory the watcher registers
+/// (`container_dir/config.yaml`) and a second, host-side directory
+/// (`host_dir/config.yaml`) an editor writes through. On a plain filesystem
+/// inotify propagates the modify event to every parent of the inode, so the
+/// parent-directory watch sees the edit too and this test passes with or
+/// without the file watch (ticket 39): it cannot discriminate the fix. What
+/// it pins, through the public seam, is that an in-place edit of the shared
+/// inode triggers a debounced reload with no `POST /reload` and no `SIGHUP`.
+/// The discriminating verification — the parent-directory watch blind
+/// across the mount boundary, the reload attributable to the file watch
+/// alone — is the opt-in Docker script `sample-apps/bind-mount-reload-verify.py`
+/// (`mise run sample-apps-bind-mount-reload-verify`, ticket 45).
 #[test]
-fn an_in_place_edit_through_a_single_file_bind_mount_triggers_a_reload() {
+fn characterization_an_in_place_edit_of_a_shared_config_inode_triggers_a_reload() {
     let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));
     let container_dir = tempdir();
     let host_dir = tempdir();
@@ -512,7 +514,6 @@ fn an_in_place_edit_through_a_single_file_bind_mount_triggers_a_reload() {
     );
     std::fs::write(&config_path, &yaml).expect("write container-side config");
     hard_link(&config_path, host_dir.join("config.yaml"))
-        // (import below)
         .expect("hard-link the config inode (bind-mount emulation)");
 
     let app = start_service_from_config(&config_path);
@@ -545,22 +546,18 @@ fn an_in_place_edit_through_a_single_file_bind_mount_triggers_a_reload() {
 fn the_watcher_does_not_reload_in_a_loop_from_its_own_config_reads() {
     let upstream = MockUpstream::start(UpstreamResponse::ok("upstream body"));
     let queue_dir = tempdir();
-    let (app, config_path) = start_with_config(&upstream.url(), &queue_dir, "");
-    let _ = config_path;
+    let (app, _config_path) = start_with_config(&upstream.url(), &queue_dir, "");
 
-    let reloads_at_start = status_document(&app.admin_url)["config"]["reloads"]
-        .as_u64()
-        .expect("reloads counter");
+    let reloads_at_start = reloads_count(&app.admin_url);
 
-    // Several debounce windows pass with no edits at all: the only events
-    // the watcher can see are the access events of the reloads themselves.
-    thread::sleep(Duration::from_secs(3));
-
-    let reloads_after = status_document(&app.admin_url)["config"]["reloads"]
-        .as_u64()
-        .expect("reloads counter");
-    assert_eq!(
-        reloads_after, reloads_at_start,
-        "access events from the reload's own config reads must not trigger reloads"
+    // No edits at all: the only events the watcher can see are the access
+    // events of the reloads themselves. Several debounce windows pass with
+    // the counter pinned at the baseline — every sample is checked, not
+    // only the last one, so a loop that somehow settled would not pass.
+    support::assert_stable_for(
+        Duration::from_secs(1),
+        || reloads_count(&app.admin_url),
+        reloads_at_start,
+        "access events from the reload's own config reads must not trigger reloads",
     );
 }
