@@ -28,9 +28,33 @@ import httpx
 
 TOXI_URL = "http://localhost:8474"
 ADMIN_URL = "http://localhost:8081"
+TRAFFIC_HOST = "localhost"
 TRAFFIC_PORTS = (8001, 8002, 8003)
+TRAFFIC_PATH = "/events"
+TRAFFIC_PARAMS = {"count": 3, "environment": "production"}
 TOXIC_NAME = "chaos-latency"
 LATENCY_MS = 12000
+
+# Every HTTP request the script issues, including the sample-app traffic.
+REQUEST_TIMEOUT_S = 30.0
+# Pause between traffic rounds so the sample apps keep up.
+TRAFFIC_ROUND_PAUSE_S = 0.2
+# Traffic rounds issued up front, before the ingestion latency measurement.
+CHAOS_TRAFFIC_ROUNDS = 30
+# Traffic rounds generated per poll while waiting for the queue to grow.
+TRAFFIC_ROUNDS_PER_POLL = 5
+# Poll cadence of `wait_for`.
+POLL_INTERVAL_S = 1
+
+# Ingestion must answer faster than this (ms) even while the Upstream is slow.
+INGESTION_LATENCY_LIMIT_MS = 2000
+
+# Seconds each `wait_for` phase may take before it is declared failed.
+HEALTHY_BASELINE_BUDGET_S = 60
+QUEUE_ACCUMULATION_BUDGET_S = 60
+UNHEALTHY_BUDGET_S = 40
+DRAIN_BUDGET_S = 120
+RECOVERY_BUDGET_S = 40
 
 # Metric name -> parsed gauge value from the Prometheus text exposition.
 GAUGES = ("vestibule_queue_items", "vestibule_upstream_healthy")
@@ -44,21 +68,23 @@ def gauge(client: httpx.Client, name: str) -> float:
     raise RuntimeError(f"metric {name} not found in the exposition")
 
 
+def sample_app_events(client: httpx.Client, port: int) -> httpx.Response:
+    """One sample-app `/events` request: the unit of all generated traffic."""
+    return client.get(
+        f"http://{TRAFFIC_HOST}:{port}{TRAFFIC_PATH}",
+        params=TRAFFIC_PARAMS,
+    )
+
+
 def generate_traffic(client: httpx.Client, rounds: int) -> None:
     for _ in range(rounds):
         for port in TRAFFIC_PORTS:
-            client.get(
-                f"http://localhost:{port}/events",
-                params={"count": 3, "environment": "production"},
-            )
-        time.sleep(0.2)
+            sample_app_events(client, port)
+        time.sleep(TRAFFIC_ROUND_PAUSE_S)
 
 
 def ingestion_latency_ms(client: httpx.Client) -> float:
-    response = client.get(
-        f"http://localhost:{TRAFFIC_PORTS[0]}/events",
-        params={"count": 3, "environment": "production"},
-    )
+    response = sample_app_events(client, TRAFFIC_PORTS[0])
     return response.elapsed.total_seconds() * 1000.0
 
 
@@ -75,17 +101,17 @@ def wait_for(
             return
         if traffic_rounds:
             generate_traffic(client, traffic_rounds)
-        time.sleep(1)
+        time.sleep(POLL_INTERVAL_S)
     print(f"FAIL: {fail_message}")
     sys.exit(1)
 
 
 def main() -> None:
-    with httpx.Client(timeout=30.0) as client:
+    with httpx.Client(timeout=REQUEST_TIMEOUT_S) as client:
         wait_for(
             client,
             lambda c: gauge(c, "vestibule_upstream_healthy") == 1.0,
-            60,
+            HEALTHY_BASELINE_BUDGET_S,
             "Upstream Health never reached Healthy before the chaos phase",
         )
         baseline_items = gauge(client, "vestibule_queue_items")
@@ -107,11 +133,11 @@ def main() -> None:
             sys.exit(1)
 
         print("==> generating traffic under latency")
-        generate_traffic(client, 30)
+        generate_traffic(client, CHAOS_TRAFFIC_ROUNDS)
 
         latency = ingestion_latency_ms(client)
         print(f"==> ingestion latency under chaos: {latency:.2f}ms")
-        if latency >= 2000:
+        if latency >= INGESTION_LATENCY_LIMIT_MS:
             print(f"FAIL: ingestion must stay fast while the Upstream is slow ({latency:.2f}ms)")
             sys.exit(1)
 
@@ -119,9 +145,9 @@ def main() -> None:
         wait_for(
             client,
             lambda c: gauge(c, "vestibule_queue_items") > baseline_items,
-            60,
+            QUEUE_ACCUMULATION_BUDGET_S,
             "the queue never accumulated under latency",
-            traffic_rounds=5,
+            traffic_rounds=TRAFFIC_ROUNDS_PER_POLL,
         )
         print(f"==> queue accumulated: queue_items={gauge(client, 'vestibule_queue_items')}")
 
@@ -131,7 +157,7 @@ def main() -> None:
         wait_for(
             client,
             lambda c: gauge(c, "vestibule_upstream_healthy") == 0.0,
-            40,
+            UNHEALTHY_BUDGET_S,
             "Upstream Health did not flip to Unhealthy under a 12s latency toxic",
         )
         print("==> Upstream Health is Unhealthy (passive failure confirmed)")
@@ -146,14 +172,14 @@ def main() -> None:
         wait_for(
             client,
             lambda c: gauge(c, "vestibule_queue_items") == 0.0,
-            120,
+            DRAIN_BUDGET_S,
             "the queue did not drain after the toxic was removed "
             f"(queue_items={gauge(client, 'vestibule_queue_items')})",
         )
         wait_for(
             client,
             lambda c: gauge(c, "vestibule_upstream_healthy") == 1.0,
-            40,
+            RECOVERY_BUDGET_S,
             "Upstream Health did not recover",
         )
 
