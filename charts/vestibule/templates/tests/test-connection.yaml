@@ -1,0 +1,42 @@
+# `helm test <release>`: the Admin Plane must answer /healthz and /readyz.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "vestibule.fullname" . }}-test-connection
+  labels:
+    {{- include "vestibule.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: test
+      image: curlimages/curl:8.23.0
+      command: [sh, -ec]
+      args:
+        - |
+          set -e
+          admin='{{ include "vestibule.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.admin.port }}'
+          curl --fail --silent --show-error "http://$admin/healthz" > /dev/null
+          curl --fail --silent --show-error "http://$admin/readyz" > /dev/null
+          echo "Admin Plane healthy and ready at $admin"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi

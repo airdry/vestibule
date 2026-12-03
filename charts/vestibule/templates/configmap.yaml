@@ -1,0 +1,15 @@
+{{- if not .Values.config.existingConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "vestibule.fullname" . }}
+  labels:
+    {{- include "vestibule.labels" . | nindent 4 }}
+data:
+  # The complete vestibule runtime configuration document. Mounted as a
+  # directory (see the pod template): kubelet swaps `..data` on every
+  # update and the file watcher hot-reloads the new content without a
+  # restart, within the kubelet sync period.
+  {{ .Values.config.fileName }}: |
+    {{- toYaml .Values.config.data | nindent 4 }}
+{{- end }}

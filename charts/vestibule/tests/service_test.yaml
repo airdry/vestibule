@@ -1,0 +1,100 @@
+suite: service, priority class and service account
+templates:
+  - service.yaml
+  - servicemonitor.yaml
+  - statefulset.yaml
+set:
+  priorityClassName: ingestion-critical
+tests:
+  - it: exposes the Data Plane and Admin Plane ports
+    template: service.yaml
+    asserts:
+      - containsDocument:
+          kind: Service
+          apiVersion: v1
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - contains:
+          path: spec.ports
+          content:
+            name: data
+            port: 8080
+            targetPort: data
+            protocol: TCP
+      - contains:
+          path: spec.ports
+          content:
+            name: admin
+            port: 8081
+            targetPort: admin
+            protocol: TCP
+
+  - it: the Service selects the workload pods
+    template: service.yaml
+    asserts:
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: vestibule
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
+
+  - it: the pod runs under the pre-existing priority class
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: ingestion-critical
+
+  - it: refuses to render a pod without a priority class
+    set:
+      priorityClassName: ""
+    template: statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: priorityClassName must be set
+
+  - it: the pod uses the default service account without an API token
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: creates no ServiceMonitor by default
+    template: servicemonitor.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: creates a ServiceMonitor scraping the Admin Plane /metrics
+    set:
+      serviceMonitor.enabled: true
+      serviceMonitor.labels:
+        release: kube-prometheus-stack
+    template: servicemonitor.yaml
+    asserts:
+      - containsDocument:
+          kind: ServiceMonitor
+          apiVersion: monitoring.coreos.com/v1
+          name: RELEASE-NAME-vestibule
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/name"]
+          value: vestibule
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
+      - contains:
+          path: spec.endpoints
+          content:
+            port: admin
+            path: /metrics
+            scheme: http
+            interval: 30s
+            scrapeTimeout: 10s

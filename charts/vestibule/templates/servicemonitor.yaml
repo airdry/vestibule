@@ -1,0 +1,24 @@
+{{- if .Values.serviceMonitor.enabled }}
+# Prometheus Operator scrape rule for the Admin Plane. The pod also carries
+# the `prometheus.io/*` annotations for annotation-based scrapers.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "vestibule.fullname" . }}
+  labels:
+    {{- include "vestibule.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    # Selector labels of the Prometheus instance that should scrape it.
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "vestibule.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: admin
+      path: /metrics
+      scheme: http
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+{{- end }}

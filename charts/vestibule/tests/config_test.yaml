@@ -1,0 +1,88 @@
+suite: config ConfigMap and hot-reload wiring
+templates:
+  - configmap.yaml
+  - statefulset.yaml
+set:
+  priorityClassName: ingestion-critical
+tests:
+  - it: renders the runtime configuration document into the ConfigMap
+    set:
+      config.data.upstream.url: http://sentry:80
+    template: configmap.yaml
+    asserts:
+      - containsDocument:
+          kind: ConfigMap
+          apiVersion: v1
+          name: RELEASE-NAME-vestibule
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s).*upstream:.*\n\s+url: http://sentry:80.*'
+
+  - it: the default configuration is a complete vestibule document
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s).*server:\n\s+admin_addr: 0\.0\.0\.0:8081\n\s+data_plane_addr: 0\.0\.0\.0:8080\n\s+shutdown_timeout: 30s.*'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s).*upstream:.*\n\s+url: http://sentry-nginx:80.*'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s).*queue:\n\s+dir: /var/lib/vestibule/queue.*'
+
+  - it: mounts the chart-managed ConfigMap as a directory
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: RELEASE-NAME-vestibule
+              defaultMode: 292
+
+  - it: rolls the pod on a config change by default through the config checksum
+    template: statefulset.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: the checksum follows the configuration content
+    set:
+      config.data.rate_limits.max_buckets: 5000
+    template: statefulset.yaml
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 3ff1b3c9c2b8a0e7d1f4c6b9a2e5d8c1f0a3b6c9d2e5f8a1b4c7d0e3f6a9b2c5d8
+
+  - it: can rely on hot reload alone without the checksum annotation
+    set:
+      config.rolloutOnChange: false
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: does not manage a ConfigMap when one already exists
+    set:
+      config.existingConfigMap: my-config
+    template: configmap.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: mounts an existing ConfigMap instead of managing one
+    set:
+      config.existingConfigMap: my-config
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: my-config
+              defaultMode: 292

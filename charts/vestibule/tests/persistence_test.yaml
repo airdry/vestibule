@@ -1,0 +1,180 @@
+suite: queue persistence per workload kind
+templates:
+  - statefulset.yaml
+  - deployment.yaml
+  - pvc.yaml
+set:
+  priorityClassName: ingestion-critical
+tests:
+  - it: StatefulSet gets a volumeClaimTemplate for the queue
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.volumeClaimTemplates
+          content:
+            metadata:
+              name: queue
+              labels:
+                app.kubernetes.io/name: vestibule
+                app.kubernetes.io/instance: RELEASE-NAME
+            spec:
+              accessModes: [ReadWriteOnce]
+              resources:
+                requests:
+                  storage: 10Gi
+
+  # The StatefulSet controller injects the per-pod PVC volume named after
+  # the template; the pod template must not define it itself.
+  - it: StatefulSet leaves the queue volume to the controller
+    template: statefulset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: queue
+
+  - it: the queue volume is mounted where the default config expects it
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: queue
+            mountPath: /var/lib/vestibule/queue
+
+  - it: sets the storage class on the volumeClaimTemplate
+    set:
+      persistence.storageClass: fast-ssd
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.volumeClaimTemplates[0].spec.storageClassName
+          value: fast-ssd
+
+  - it: omits the storage class so the cluster default applies
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.volumeClaimTemplates[0].spec.storageClassName
+
+  - it: StatefulSet uses an emptyDir when persistence is disabled
+    set:
+      persistence.enabled: false
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.volumeClaimTemplates
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: queue
+            emptyDir: {}
+
+  - it: the emptyDir can be size-limited
+    set:
+      persistence.enabled: false
+      persistence.emptyDir.sizeLimit: 2Gi
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: queue
+            emptyDir:
+              sizeLimit: 2Gi
+
+  - it: Deployment creates one PVC for the queue
+    set:
+      workload.kind: Deployment
+    template: pvc.yaml
+    asserts:
+      - containsDocument:
+          kind: PersistentVolumeClaim
+          apiVersion: v1
+          name: RELEASE-NAME-vestibule
+      - equal:
+          path: spec.accessModes
+          value: [ReadWriteOnce]
+      - equal:
+          path: spec.resources.requests.storage
+          value: 10Gi
+
+  - it: Deployment mounts the chart-created PVC
+    set:
+      workload.kind: Deployment
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "queue")].persistentVolumeClaim.claimName
+          value: RELEASE-NAME-vestibule
+
+  - it: Deployment can reuse an existing PVC
+    set:
+      workload.kind: Deployment
+      persistence.existingClaim: my-queue
+    template: pvc.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Deployment mounts the existing PVC
+    set:
+      workload.kind: Deployment
+      persistence.existingClaim: my-queue
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "queue")].persistentVolumeClaim.claimName
+          value: my-queue
+
+  - it: Deployment with an emptyDir needs no PVC
+    set:
+      workload.kind: Deployment
+      persistence.enabled: false
+    template: pvc.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: Deployment with an emptyDir mounts it
+    set:
+      workload.kind: Deployment
+      persistence.enabled: false
+    template: deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: queue
+            emptyDir: {}
+
+  - it: rejects a multi-replica Deployment on a ReadWriteOnce queue
+    set:
+      workload.kind: Deployment
+      replicas: 2
+    template: deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: ReadWriteOnce queue volume cannot be shared by 2 replicas
+
+  - it: allows a multi-replica Deployment on a ReadWriteMany queue
+    set:
+      workload.kind: Deployment
+      replicas: 2
+      persistence.accessModes: [ReadWriteMany]
+    template: deployment.yaml
+    asserts:
+      - containsDocument:
+          kind: Deployment
+          apiVersion: apps/v1
+
+  - it: allows a multi-replica Deployment without a persistent queue
+    set:
+      workload.kind: Deployment
+      replicas: 2
+      persistence.enabled: false
+    template: deployment.yaml
+    asserts:
+      - containsDocument:
+          kind: Deployment
+          apiVersion: apps/v1

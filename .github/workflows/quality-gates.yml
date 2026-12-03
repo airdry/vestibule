@@ -1,6 +1,6 @@
 name: Quality gates
 
-# The five Rust quality gates from AGENTS.md (mokevnin/dev-quality-gates#rust),
+# The Rust quality gates from AGENTS.md (mokevnin/dev-quality-gates#rust),
 # executed through the very `mise.toml` tasks developers run locally. Keeping a
 # single source of truth for tool versions and commands means CI cannot drift
 # from `mise run gates`.
@@ -55,6 +55,14 @@ jobs:
 
       - name: cargo-deny (advisories, licenses, bans, sources)
         run: mise run deny
+
+      # The chart gates are compile-free: lint the templates and run the
+      # helm-unittest suite against them before the Rust build starts.
+      - name: Chart lint
+        run: mise run chart-lint
+
+      - name: Chart unit tests
+        run: mise run chart-test
 
       # clippy and the test suite share one compilation pass: clippy-driver is
       # the workspace rustc wrapper, so the crate is linted while it is built
