@@ -344,7 +344,7 @@ fn same_sentry_key_but_different_auth_headers_are_never_merged() {
     ingest_envelope_with_auth(&app, "first", "Sentry sentry_key=abc123, sentry_version=7");
     ingest_envelope_with_auth(&app, "second", "Sentry sentry_key=abc123, sentry_version=8");
 
-    support::wait_until(|| !support::non_probe_requests(&upstream).is_empty());
+    support::wait_until(|| support::non_probe_requests(&upstream).len() >= 2);
     let requests = support::non_probe_requests(&upstream);
     assert_eq!(
         requests.len(),
@@ -379,7 +379,7 @@ fn header_auth_and_query_auth_are_never_merged() {
     ingest_envelope(&app, "first", "abc123");
     ingest_envelope_with_query_auth(&app, "second", "abc123");
 
-    support::wait_until(|| !support::non_probe_requests(&upstream).is_empty());
+    support::wait_until(|| support::non_probe_requests(&upstream).len() >= 2);
     let requests = support::non_probe_requests(&upstream);
     assert_eq!(
         requests.len(),
