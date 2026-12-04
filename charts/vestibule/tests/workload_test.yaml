@@ -235,7 +235,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/airdry/vestibule:0.10.0
+          value: ghcr.io/airdry/vestibule:0.11.0
       - equal:
           path: spec.template.spec.containers[0].imagePullPolicy
           value: IfNotPresent

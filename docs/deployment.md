@@ -42,7 +42,7 @@ docker run -d --name vestibule \
   -p 8080:8080 -p 8081:8081 \
   -v "$PWD/config.yaml:/etc/vestibule/config.yaml:ro" \
   -v vestibule-queue:/var/lib/vestibule \
-  ghcr.io/airdry/vestibule:0.10
+  ghcr.io/airdry/vestibule:0.11
 ```
 
 There is no `latest` tag — pin the release line you depend on; see

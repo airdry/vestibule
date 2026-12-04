@@ -8,7 +8,7 @@ type: application
 version: 0.2.0
 # The application version the chart deploys by default. The release workflow
 # keeps it equal to the published image tag (Cargo.toml version).
-appVersion: "0.10.0"
+appVersion: "0.11.0"
 keywords:
   - sentry
   - rate-limiting
