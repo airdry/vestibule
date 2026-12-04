@@ -344,7 +344,7 @@ fn same_sentry_key_but_different_auth_headers_are_never_merged() {
     ingest_envelope_with_auth(&app, "first", "Sentry sentry_key=abc123, sentry_version=7");
     ingest_envelope_with_auth(&app, "second", "Sentry sentry_key=abc123, sentry_version=8");
 
-    support::wait_until(|| !support::non_probe_requests(&upstream).is_empty());
+    support::wait_until(|| support::non_probe_requests(&upstream).len() >= 2);
     let requests = support::non_probe_requests(&upstream);
     assert_eq!(
         requests.len(),
@@ -379,7 +379,7 @@ fn header_auth_and_query_auth_are_never_merged() {
     ingest_envelope(&app, "first", "abc123");
     ingest_envelope_with_query_auth(&app, "second", "abc123");
 
-    support::wait_until(|| !support::non_probe_requests(&upstream).is_empty());
+    support::wait_until(|| support::non_probe_requests(&upstream).len() >= 2);
     let requests = support::non_probe_requests(&upstream);
     assert_eq!(
         requests.len(),
@@ -454,4 +454,82 @@ fn a_single_envelope_record_is_flushed_after_flush_interval() {
         "a single-record batch is forwarded verbatim"
     );
     assert!(String::from_utf8_lossy(&request.body).contains("\"single\""));
+}
+
+/// Regression test for the chaos-found stall (ticket 40): when the worker
+/// job channel saturates (a slow Upstream plus a burst of distinct-
+/// credential records sealed on one flush tick), the dispatcher must apply
+/// backpressure instead of dropping jobs — the queue must drain completely
+/// and every record must be delivered exactly once.
+#[test]
+fn a_saturated_job_channel_never_drops_records_or_stalls_the_queue() {
+    // One slow worker: each delivery attempt occupies the worker long
+    // enough for sealed jobs to overflow the 64-slot job channel.
+    let upstream = MockUpstream::start(
+        UpstreamResponse::ok("upstream body").with_latency(Duration::from_millis(50)),
+    );
+    let config = support::config_yaml_with(
+        &upstream.url(),
+        support::ephemeral_port(),
+        support::ephemeral_port(),
+        "batch:\n\
+         \x20 max_items: 1000\n\
+         \x20 max_bytes: 10485760\n\
+         \x20 flush_interval: 50ms\n\
+         \x20 workers: 1\n\
+         \x20 max_requests_per_sec: 1000\n",
+    );
+    let app = support::start_service(&config);
+    support::wait_until_health(&app, true);
+
+    // 100 records with distinct credentials: 100 merge groups sealed across
+    // flush ticks produce far more jobs than the 64-slot channel holds.
+    for index in 0..100 {
+        ingest_envelope_with_auth_and_key(
+            &app,
+            &format!("saturated-{index:03}"),
+            &format!("key-{index:03}"),
+            &format!("Sentry sentry_key=key-{index:03}, sentry_version=7"),
+        );
+    }
+
+    // The Upstream recovers (responses become instant): every record must
+    // reach the mock Upstream, exactly once, and the queue checkpoint must
+    // catch up (queue drained to zero).
+    upstream.set_response(UpstreamResponse::ok("upstream body"));
+    support::wait_until_within(Duration::from_secs(30), || {
+        delivered_credentials(&upstream).len() >= 100
+    });
+
+    // Exactly-once, per record: credentials are the record identity (each
+    // record here carries a distinct `X-Sentry-Auth`, and records with
+    // distinct credentials never merge), so the delivered credentials must
+    // be the expected multiset — every record once, none lost or duplicated.
+    let mut delivered = delivered_credentials(&upstream);
+    let mut expected: Vec<String> = (0..100)
+        .map(|index| format!("Sentry sentry_key=key-{index:03}, sentry_version=7"))
+        .collect();
+    delivered.sort();
+    expected.sort();
+    assert_eq!(
+        delivered, expected,
+        "every record must be delivered exactly once"
+    );
+    support::wait_until_within(Duration::from_secs(10), || {
+        support::queue_items_at(&app.admin_url) == Some(0.0)
+    });
+}
+
+/// The `X-Sentry-Auth` credential of every non-probe request recorded by the
+/// mock Upstream, one entry per delivered record.
+fn delivered_credentials(upstream: &MockUpstream) -> Vec<String> {
+    support::non_probe_requests(upstream)
+        .into_iter()
+        .map(|request| {
+            request
+                .header("x-sentry-auth")
+                .expect("delivered requests carry the record's X-Sentry-Auth")
+                .to_owned()
+        })
+        .collect()
 }

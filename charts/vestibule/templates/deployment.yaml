@@ -1,0 +1,28 @@
+{{- $kind := include "vestibule.workloadKind" . -}}
+{{- if eq $kind "Deployment" }}
+{{- $replicas := .Values.replicas | int -}}
+{{- if and .Values.persistence.enabled (gt $replicas 1) (not (has "ReadWriteMany" .Values.persistence.accessModes)) }}
+{{- fail (printf "a ReadWriteOnce queue volume cannot be shared by %d replicas of a Deployment: use workload.kind=StatefulSet (one PVC per pod), set persistence.accessModes to [ReadWriteMany], or run a single replica" $replicas) }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vestibule.fullname" . }}
+  labels:
+    {{- include "vestibule.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  strategy:
+    type: {{ include "vestibule.strategyType" . }}
+    {{- if eq .Values.strategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxSurge: {{ .Values.strategy.rollingUpdate.maxSurge | default 1 }}
+      maxUnavailable: {{ .Values.strategy.rollingUpdate.maxUnavailable | default 0 }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "vestibule.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "vestibule.podTemplate" . | nindent 4 }}
+{{- end }}

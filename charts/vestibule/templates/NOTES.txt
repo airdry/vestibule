@@ -1,0 +1,34 @@
+{{- $kind := include "vestibule.workloadKind" . }}
+{{- $name := include "vestibule.fullname" . }}
+vestibule was installed as a {{ $kind }} ({{ .Values.replicas }} replica(s)) in the
+`{{ .Release.Namespace }}` namespace, image {{ include "vestibule.image" . }}.
+
+Check it:
+
+  kubectl --namespace {{ .Release.Namespace }} get {{ lower $kind }} {{ $name }}
+  kubectl --namespace {{ .Release.Namespace }} logs {{ lower $kind }}/{{ $name }}
+
+The Admin Plane is reachable inside the cluster on
+`{{ $name }}.{{ .Release.Namespace }}.svc:{{ .Values.service.admin.port }}`:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ $name }} 8081:{{ .Values.service.admin.port }}
+  curl -s localhost:8081/status
+
+Point your Sentry DSNs at the Data Plane (`:{{ .Values.service.data.port }}`) through
+your ingress or load balancer; terminate TLS in front of it.
+
+Configuration changes (`helm upgrade` with new `config.data`) roll the {{ lower $kind }} through
+the `checksum/config` annotation, so startup-only keys (listeners, `upstream.url`,
+`queue.dir`, `queue.max_bytes`, ...) take effect. Do not mount the ConfigMap through
+`subPath`: kubelet never updates such a mount.
+{{- if not .Values.config.rolloutOnChange }}
+
+`config.rolloutOnChange` is false: the pod is not restarted on configuration changes.
+Hot-reloadable keys apply within the kubelet sync period (1m by default); startup-only
+keys (listeners, `upstream.url`, `queue.dir`, `queue.max_bytes`, ...) need a manual restart.
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+
+WARNING: `persistence.enabled` is false: the Ingestion Queue lives on an emptyDir
+and buffered telemetry is lost with the pod.
+{{- end }}

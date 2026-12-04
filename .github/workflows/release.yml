@@ -4,7 +4,10 @@ name: Release
 # It runs when a pull request lands on main (and for `v*` tags and manual runs),
 # and always targets the version declared in Cargo.toml: the image tag and the
 # crate version cannot drift. Pushing the image additionally requires an approval
-# of the `release` environment, so nothing reaches GHCR unapproved.
+# of the `release` environment, so nothing reaches GHCR unapproved. The same
+# run publishes the Helm chart that deploys that image: the chart's
+# `appVersion` is kept equal to the image version and the chart is pushed to
+# GHCR as an OCI artifact and attached to the GitHub Release.
 
 on:
   push:
@@ -141,18 +144,20 @@ jobs:
             echo "published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Two exporters in one build: the registry (the public package) and a local
-      # tarball that is attached to the GitHub Release for download without a
-      # registry login.
-      - name: Build and push
+      # Two-phase publish: the tarball is built once (with the exact tags
+      # and OCI labels being published), scanned for vulnerabilities, and
+      # only then loaded and pushed — there is no second build, so no second
+      # build can produce different layers. All steps share the publish
+      # condition, so an already-published version that is skipped is
+      # neither scanned nor pushed.
+      - name: Build image tarball
         if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
         uses: docker/build-push-action@v7
         with:
           context: .
+          push: false
           tags: ${{ steps.meta.outputs.tags }}
-          outputs: |
-            type=registry
-            type=docker,dest=${{ runner.temp }}/vestibule-image.tar
+          outputs: type=docker,dest=${{ runner.temp }}/vestibule-image.tar
           labels: |
             org.opencontainers.image.title=vestibule
             org.opencontainers.image.description=HTTP rate-limiting and buffering proxy for self-hosted Sentry
@@ -163,6 +168,65 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # The gate fails the job on CRITICAL/HIGH findings with a fixed
+      # version available, blocking the push to GHCR; the report is still
+      # uploaded when the gate is red. Suppressing a finding is only
+      # allowed via a checked-in, commented .trivyignore entry.
+      - name: Scan image for vulnerabilities
+        if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
+        uses: ./.github/actions/trivy-scan
+        with:
+          tarball: ${{ runner.temp }}/vestibule-image.tar
+          report: ${{ runner.temp }}/trivy-report.json
+          artifact: trivy-report-sha-${{ github.sha }}
+
+      # Push the scanned bytes themselves: load the tarball (docker save
+      # preserves the tags set at build time), push every tag to a
+      # disposable local registry to record the manifest digest the tarball
+      # yields, then push the same tags to GHCR and require the digests to
+      # match. Equality of manifest digests means the registry is serving
+      # exactly the image that was scanned.
+      - name: Push the scanned image
+        if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
+        run: |
+          tarball="${{ runner.temp }}/vestibule-image.tar"
+
+          docker load --quiet --input "$tarball"
+
+          docker run -d --name digest-proof -p 127.0.0.1:5000:5000 registry:2
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:5000/v2/ > /dev/null && break
+            sleep 1
+          done
+
+          manifest_digest() { # <repo> <tag>
+            curl -sf -D - -o /dev/null \
+              -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' \
+              "http://127.0.0.1:5000/v2/$1/manifests/$2" \
+              | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
+          }
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+
+            local_ref="127.0.0.1:5000/${tag#*/}" # strip the ghcr.io/ prefix
+            lrepo="${local_ref#127.0.0.1:5000/}"
+            ltag="${lrepo##*:}"
+
+            docker tag "$tag" "$local_ref"
+            docker push --quiet "$local_ref"
+            local_digest=$(manifest_digest "${lrepo%:*}" "$ltag")
+
+            docker push --quiet "$tag"
+            remote_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+
+            if [ "$local_digest" != "$remote_digest" ]; then
+              echo "::error::digest mismatch for $tag: tarball $local_digest, registry $remote_digest"
+              exit 1
+            fi
+            echo "$tag digest $remote_digest (verified against the loaded tarball)" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "${{ steps.meta.outputs.tags }}"
 
       - name: Publish GitHub Release
         if: ${{ inputs.force || steps.exists.outputs.published == 'false' }}
@@ -193,4 +257,124 @@ jobs:
             echo '```'
             echo "${{ steps.meta.outputs.taglist }}"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The chart follows the image: when the published version is not yet the
+  # chart's `appVersion`, the chart is bumped (appVersion, plus a minor
+  # chart version bump because the default image changed), committed back to
+  # main and published. Chart-only changes bump `version` by hand in their
+  # pull request (enforced by ci.yml) and are published by the next main push.
+  chart:
+    name: Publish Helm chart
+    needs: [gates, verify, publish]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/pkgs/container/charts%2Fvestibule
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+
+      - name: Install the pinned tools
+        uses: jdx/mise-action@v5
+
+      - name: Read the chart state
+        id: chart
+        run: |
+          python3 - "${{ needs.verify.outputs.version }}" <<'EOF' >> "$GITHUB_OUTPUT"
+          import sys, yaml
+          path = "charts/vestibule/Chart.yaml"
+          chart = yaml.safe_load(open(path))
+          image = sys.argv[1]
+          app = chart["appVersion"]
+          major, minor, patch = (int(x) for x in chart["version"].split("."))
+          if app != image:
+              # A new default image is a feature of the chart: minor bump.
+              version = f"{major}.{minor + 1}.0"
+          else:
+              version = chart["version"]
+          print(f"app={app}")
+          print(f"image={image}")
+          print(f"version={version}")
+          print(f"bump={'true' if app != image else 'false'}")
+          EOF
+
+      # Only a push to main carries the bump: a tag or a manual run publishes
+      # the chart exactly as committed, and the bump lands on the next main push.
+      - name: Commit the appVersion bump to main
+        if: steps.chart.outputs.bump == 'true' && github.ref == 'refs/heads/main'
+        run: |
+          python3 - "${{ steps.chart.outputs.version }}" "${{ steps.chart.outputs.image }}" <<'EOF'
+          import sys
+          version, image = sys.argv[1], sys.argv[2]
+          path = "charts/vestibule/Chart.yaml"
+          text = open(path).read()
+          import re
+          text = re.sub(r'(?m)^version: .*$', f'version: {version}', text)
+          text = re.sub(r'(?m)^appVersion: ".*"$', f'appVersion: "{image}"', text)
+          open(path, "w").write(text)
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add charts/vestibule/Chart.yaml
+          git commit -m "chore(chart): deploy vestibule ${{ steps.chart.outputs.image }} by default [skip ci]"
+          # The release approval may have taken minutes: rebase onto a main
+          # that may have moved instead of being rejected as non-fast-forward.
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Lint and unit-test the chart
+        run: |
+          mise run chart-lint
+          mise run chart-test
+
+      - name: Package the chart
+        run: helm package charts/vestibule --destination dist
+
+      - name: Log in to GHCR
+        run: helm registry login ghcr.io --username "${{ github.actor }}" --password "${{ secrets.GITHUB_TOKEN }}"
+
+      # Chart releases are immutable like image tags: an already-published
+      # version is left alone instead of being overwritten.
+      - name: Check whether the chart version is already published
+        id: exists
+        run: |
+          version="${{ steps.chart.outputs.version }}"
+          if helm show chart "oci://ghcr.io/${{ github.repository_owner }}/charts/vestibule" --version "$version" > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::chart $version is already published; nothing to push."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the chart to GHCR
+        if: steps.exists.outputs.published == 'false'
+        run: helm push dist/*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
+
+      - name: Attach the chart to the GitHub Release
+        run: |
+          gh release upload "v${{ needs.verify.outputs.version }}" dist/*.tgz --clobber \
+            || echo "::notice::release v${{ needs.verify.outputs.version }} has no assets entry point yet; the chart is on GHCR."
+
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report the published chart
+        run: |
+          {
+            echo "### Published Helm chart"
+            echo ""
+            echo '```'
+            echo "helm upgrade --install vestibule \"
+            echo "  oci://ghcr.io/${{ github.repository_owner }}/charts/vestibule --version ${{ steps.chart.outputs.version }}"
+            echo '```'
+            echo ""
+            echo "Deploys image \`${{ needs.verify.outputs.version }}\` by default."
           } >> "$GITHUB_STEP_SUMMARY"

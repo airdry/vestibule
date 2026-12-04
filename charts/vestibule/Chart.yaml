@@ -1,0 +1,22 @@
+apiVersion: v2
+name: vestibule
+description: A Helm chart for vestibule, the HTTP rate-limiting and buffering proxy in front of a self-hosted Sentry installation
+type: application
+# Chart version: bumped on every chart change, independently of the application
+# version. A release that only changes the chart bumps this and leaves
+# `appVersion` alone; a release that publishes a new image bumps both.
+version: 0.2.0
+# The application version the chart deploys by default. The release workflow
+# keeps it equal to the published image tag (Cargo.toml version).
+appVersion: "0.11.0"
+keywords:
+  - sentry
+  - rate-limiting
+  - proxy
+  - relay
+home: https://github.com/airdry/vestibule
+sources:
+  - https://github.com/airdry/vestibule
+maintainers:
+  - name: vestibule maintainers
+    url: https://github.com/airdry/vestibule

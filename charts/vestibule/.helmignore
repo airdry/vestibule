@@ -1,0 +1,21 @@
+# Patterns to ignore when building the package.
+# Helm's own defaults plus the chart's test suite, which is not part of the
+# distributed chart.
+.DS_Store
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.project
+.idea/
+*.tmproj
+.vscode/
+tests/

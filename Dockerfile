@@ -24,18 +24,35 @@ WORKDIR /build
 
 # Compile third-party dependencies in their own layer so source-only changes
 # do not invalidate the expensive native builds.
+#
+# The throwaway stub main.rs references none of the direct dependencies, so
+# Cargo's manifest lint `cargo::unused_dependencies` (warn by default; a cargo
+# lint, untouched by RUSTFLAGS/-D warnings) would fire for every one of them.
+# That is a false positive of the caching trick, not a hygiene problem — the
+# real gate for dead dependencies is `cargo machete`. The lint override is
+# appended to the manifest for this layer only; the COPY below restores the
+# pristine Cargo.toml before the real build, so the override never reaches the
+# shipped artifact. Self-maintaining: adding a dependency needs no Dockerfile
+# change.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
+    && printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml \
     && cargo build --release --locked --target x86_64-unknown-linux-musl \
+        --bin vestibule \
     && rm -rf src
 
-# The build context excludes tests/ (see .dockerignore); only the application
-# sources are copied into the image.
+# Restore the unmodified manifest (drops the warming layer's lint override)
+# and copy the real sources. The build context excludes tests/ (see
+# .dockerignore); only the application sources are copied into the image.
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 # Force the package targets to rebuild after the source copy while keeping the
 # dependency artifacts from the previous layer.
+# --bin vestibule in both cargo build invocations keeps the warming layer
+# compiling exactly the target set of the real build, even if the package
+# later grows examples, benches or a second binary.
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release --locked --target x86_64-unknown-linux-musl \
         --bin vestibule \

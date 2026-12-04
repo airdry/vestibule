@@ -1,0 +1,241 @@
+# Default values for the vestibule chart. Every key is documented here;
+# the runtime configuration document under `config.data` follows the
+# project's configuration reference (docs/configuration.md).
+
+# -- Workload kind. `StatefulSet` (default) gives each pod its own PVC for
+# the Ingestion Queue through `volumeClaimTemplates`; `Deployment` is
+# valid with a single replica on one PVC, a ReadWriteMany volume, or an
+# ephemeral queue (`persistence.enabled: false`).
+workload:
+  kind: StatefulSet
+
+# -- Number of pods. Each pod has its own in-memory rate limiter and its
+# own queue, so effective rate limits multiply by this number.
+replicas: 1
+
+# -- Rollout strategy. `RollingUpdate` and `OnDelete` apply to a
+# StatefulSet; `RollingUpdate` and `Recreate` apply to a Deployment.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    # -- Deployment: how many extra pods may be created during the roll
+    # (integer or percentage). StatefulSet: unused.
+    maxSurge: 1
+    # -- How many pods may be unavailable during the roll (integer or
+    # percentage). For a StatefulSet this needs Kubernetes >= 1.24.
+    maxUnavailable: 0
+    # -- StatefulSet only: roll pods with an ordinal >= this value first
+    # (canary by ordinal). `0` rolls everything.
+    partition: 0
+
+# -- Minimum time in seconds a new pod must be ready before it is counted
+# as available, which paces a rolling update: the next pod is not created
+# until the previous one has stayed ready this long. `0` is the
+# Kubernetes default.
+minReadySeconds: 30
+
+# -- StatefulSet only: `OrderedReady` (one pod at a time, in ordinal
+# order) or `Parallel`.
+podManagementPolicy: OrderedReady
+
+image:
+  # -- The released image repository. The chart never builds the image.
+  repository: ghcr.io/airdry/vestibule
+  # -- Image tag. Empty means the chart's `appVersion`, which the release
+  # workflow keeps equal to the published image version.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# -- Pull secrets for a private registry.
+imagePullSecrets: []
+
+# -- Name of an existing cluster PriorityClass for the pods (required; the
+# chart does not create one). Node-pressure eviction and preemption then
+# never silently deprioritize the ingestion buffer.
+priorityClassName: ""
+
+# -- Client-facing Service fronting ingress and SDK traffic. A StatefulSet
+# additionally gets a separate headless Service (`<fullname>-headless`) for
+# its per-pod DNS identity; this one keeps a routable ClusterIP.
+service:
+  # -- `ClusterIP`, `NodePort` or `LoadBalancer`.
+  type: ClusterIP
+  # -- Fixed ClusterIP, or `None` to make this Service headless too.
+  clusterIP: ""
+  annotations: {}
+  data:
+    # -- Data Plane port: the SDK ingestion endpoint (DSN host). Also the
+    # container port; keep it equal to `server.data_plane_addr`.
+    port: 8080
+  admin:
+    # -- Admin Plane port: /healthz, /readyz, /metrics, /status, POST
+    # /reload. Keep it off the public internet. Also the container port;
+    # keep it equal to `server.admin_addr`.
+    port: 8081
+
+# -- Pod termination grace period in seconds. Must exceed
+# `config.data.server.shutdown_timeout` (30s by default) plus the final
+# queue fsync, or SIGKILL cuts the final sync short. `null` derives it from
+# the configured `shutdown_timeout` plus `shutdownGraceMarginSeconds`, so it
+# keeps tracking the timeout; the fixed default covers the default timeout
+# with room to spare.
+terminationGracePeriodSeconds: 60
+# -- Seconds added to `shutdown_timeout` when the grace period is derived.
+shutdownGraceMarginSeconds: 15
+
+podAnnotations: {}
+podLabels: {}
+
+serviceMonitor:
+  # -- Create a Prometheus Operator `ServiceMonitor` scraping the Admin
+  # Plane `/metrics`. The pod annotations above serve annotation-based
+  # scrapers either way.
+  enabled: false
+  # -- Labels matching the Prometheus instance's `serviceMonitorSelector`.
+  labels: {}
+  interval: 30s
+  scrapeTimeout: 10s
+
+podSecurityContext:
+  runAsNonRoot: true
+  # The distroless `nonroot` user.
+  runAsUser: 65532
+  runAsGroup: 65532
+  # Makes the queue volume writable for the nonroot user.
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: admin
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  # Answers 503 only during graceful shutdown; it stays 200 while the
+  # Upstream is down so traffic keeps flowing into the buffer.
+  httpGet:
+    path: /readyz
+    port: admin
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# -- Pod topology spread constraints, passed through as written. Spread
+# replicas across zones or nodes so the loss of one failure domain does
+# not take every instance; `labelSelector` must match the pod labels.
+# Example:
+#   - maxSkew: 1
+#     topologyKey: topology.kubernetes.io/zone
+#     whenUnsatisfiable: ScheduleAnyway
+#     labelSelector:
+#       matchLabels:
+#         app.kubernetes.io/name: vestibule
+topologySpreadConstraints: []
+
+persistence:
+  # -- Persistent volume for the Ingestion Queue. `false` runs the queue
+  # on an `emptyDir`: accepted-but-undelivered telemetry dies with the pod.
+  enabled: true
+  # -- Existing PVC to reuse (Deployment only; a StatefulSet always creates
+  # one PVC per pod).
+  existingClaim: ""
+  # -- Storage class; empty means the cluster default.
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 10Gi
+  # -- Where the queue directory is mounted. The default configuration
+  # points `queue.dir` here.
+  mountPath: /var/lib/vestibule/queue
+  emptyDir:
+    sizeLimit: ""
+
+config:
+  # -- Mount an existing ConfigMap instead of rendering `data` into one.
+  # It must contain a `config.yaml` key (see `fileName`).
+  existingConfigMap: ""
+  # -- Mount directory. The ConfigMap is mounted as a directory, never
+  # through `subPath`: kubelet atomically swaps the `..data` symlink inside
+  # it on every update, which is what the file watcher needs to hot-reload
+  # the configuration without a restart.
+  mountPath: /etc/vestibule
+  # -- Configuration file name inside the ConfigMap.
+  fileName: config.yaml
+  # -- Restart the pod whenever the configuration changes (default): the
+  # pod template carries a `checksum/config` annotation with the SHA-256 of
+  # the rendered ConfigMap, so `helm upgrade` rolls the workload and
+  # startup-only keys (`server.*_addr`, `upstream.url`, `queue.dir`,
+  # `queue.max_bytes`, ...) take effect. Set to false to rely on hot reload
+  # alone: the file watcher then applies every hot-reloadable key within the
+  # kubelet sync period without a restart.
+  rolloutOnChange: true
+  # -- The complete vestibule configuration document (docs/configuration.md).
+  # Hot-reloadable keys apply within the kubelet sync period (1m by default)
+  # after `helm upgrade`; startup-only keys need `rolloutOnChange: true`
+  # or a manual restart.
+  data:
+    server:
+      data_plane_addr: "0.0.0.0:8080"
+      admin_addr: "0.0.0.0:8081"
+      shutdown_timeout: "30s"
+    upstream:
+      # The Sentry reverse proxy (nginx in front of Relay). A path becomes
+      # a prefix on every forwarded request.
+      url: "http://sentry-nginx:80"
+      timeout: "10s"
+      healthcheck:
+        path: "/"
+        expected_statuses: [200]
+        interval: "10s"
+        timeout: "2s"
+        unhealthy_threshold: 3
+        healthy_threshold: 2
+    ingest:
+      success_status_code: 201
+      max_compressed_body_bytes: 10485760
+      max_decompressed_body_bytes: 52428800
+    queue:
+      dir: "/var/lib/vestibule/queue"
+      max_bytes: 8589934592
+      segment_size_bytes: 16777216
+      max_age: "24h"
+      overflow_policy: drop_oldest
+      fsync_mode: periodic
+      fsync_interval: "200ms"
+    batch:
+      max_items: 100
+      max_bytes: 10485760
+      flush_interval: "100ms"
+      workers: 4
+      max_requests_per_sec: 100
+    rate_limits:
+      max_buckets: 10000
+      bucket_ttl: "10m"
+      defaults: {}
+    observability:
+      log_level: "info"
+      environment_label_allowlist: [stage, preprod, prod, production]

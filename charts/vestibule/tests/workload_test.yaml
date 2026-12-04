@@ -1,0 +1,410 @@
+suite: workload template selection and rollout strategy
+templates:
+  - statefulset.yaml
+  - deployment.yaml
+set:
+  priorityClassName: ingestion-critical
+tests:
+  - it: renders a StatefulSet by default
+    template: statefulset.yaml
+    asserts:
+      - containsDocument:
+          kind: StatefulSet
+          apiVersion: apps/v1
+
+  - it: renders no Deployment by default
+    template: deployment.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders a Deployment when kind is Deployment
+    set:
+      workload.kind: Deployment
+    template: deployment.yaml
+    asserts:
+      - containsDocument:
+          kind: Deployment
+          apiVersion: apps/v1
+
+  - it: renders no StatefulSet when kind is Deployment
+    set:
+      workload.kind: Deployment
+    template: statefulset.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects an unknown workload kind
+    set:
+      workload.kind: DaemonSet
+    template: statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: workload.kind must be one of
+
+  - it: defaults to one replica
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+
+  - it: uses the configured replica count
+    set:
+      replicas: 3
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+
+  - it: StatefulSet rolls with the configured update strategy
+    set:
+      strategy.rollingUpdate.partition: 2
+      strategy.rollingUpdate.maxUnavailable: 1
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.updateStrategy.type
+          value: RollingUpdate
+      - equal:
+          path: spec.updateStrategy.rollingUpdate.partition
+          value: 2
+      - equal:
+          path: spec.updateStrategy.rollingUpdate.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.updateStrategy.rollingUpdate.maxSurge
+
+  - it: StatefulSet supports the OnDelete strategy
+    set:
+      strategy.type: OnDelete
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.updateStrategy.type
+          value: OnDelete
+      - notExists:
+          path: spec.updateStrategy.rollingUpdate
+
+  - it: StatefulSet rejects the Recreate strategy
+    set:
+      strategy.type: Recreate
+    template: statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: strategy.type Recreate is only valid for a Deployment
+
+  - it: Deployment rolls with maxSurge and maxUnavailable
+    set:
+      workload.kind: Deployment
+      strategy.rollingUpdate.maxSurge: 25%
+      strategy.rollingUpdate.maxUnavailable: 1
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: RollingUpdate
+      - equal:
+          path: spec.strategy.rollingUpdate.maxSurge
+          value: 25%
+      - equal:
+          path: spec.strategy.rollingUpdate.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.strategy.rollingUpdate.partition
+
+  - it: Deployment supports the Recreate strategy
+    set:
+      workload.kind: Deployment
+      strategy.type: Recreate
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - notExists:
+          path: spec.strategy.rollingUpdate
+
+  - it: Deployment rejects the OnDelete strategy
+    set:
+      workload.kind: Deployment
+      strategy.type: OnDelete
+    template: deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: strategy.type OnDelete is only valid for a StatefulSet
+
+  - it: rejects an unknown strategy type
+    set:
+      strategy.type: BlueGreen
+    template: statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: strategy.type must be one of
+
+  - it: the pod always carries a priority class name
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: ingestion-critical
+
+  - it: the pod runs the image as nonroot with a read-only root filesystem
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 65532
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tmp
+            emptyDir: {}
+
+  - it: the termination grace period defaults to 60s, above shutdown_timeout plus the final fsync
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 60
+
+  - it: a null grace period derives 45s from the default shutdown_timeout
+    set:
+      terminationGracePeriodSeconds: null
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 45
+
+  - it: a derived grace period tracks a hot-reloaded shutdown_timeout
+    set:
+      terminationGracePeriodSeconds: null
+      config.data.server.shutdown_timeout: "1m"
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 75
+
+  - it: an explicit termination grace period wins over the derived one
+    set:
+      terminationGracePeriodSeconds: 90
+      config.data.server.shutdown_timeout: "1m"
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 90
+
+  - it: the derived grace period is rounded up for sub-second shutdown timeouts
+    set:
+      terminationGracePeriodSeconds: null
+      config.data.server.shutdown_timeout: 500ms
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 16
+
+  - it: rejects a shutdown timeout it cannot parse
+    set:
+      terminationGracePeriodSeconds: null
+      config.data.server.shutdown_timeout: soon
+    template: statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: cannot parse config.server.shutdown_timeout
+
+  - it: the image is the released GHCR image pinned to the chart app version
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/airdry/vestibule:0.11.0
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: an explicit image tag overrides the app version
+    set:
+      image.tag: sha-abc1234
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/airdry/vestibule:sha-abc1234
+
+  - it: exposes the Data Plane and Admin Plane container ports
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: data
+            containerPort: 8080
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: admin
+            containerPort: 8081
+            protocol: TCP
+
+  - it: probes liveness on /healthz and readiness on /readyz over the Admin Plane
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.port
+          value: admin
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.port
+          value: admin
+
+  - it: applies the configured resources
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.memory
+          value: 256Mi
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+
+  - it: scrapes the Admin Plane /metrics endpoint
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["prometheus.io/scrape"]
+          value: "true"
+      - equal:
+          path: spec.template.metadata.annotations["prometheus.io/port"]
+          value: "8081"
+      - equal:
+          path: spec.template.metadata.annotations["prometheus.io/path"]
+          value: /metrics
+
+  - it: merges custom pod annotations
+    set:
+      podAnnotations:
+        example.com/sidecar: "true"
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["example.com/sidecar"]
+          value: "true"
+
+  - it: paces the roll with the default minReadySeconds
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.minReadySeconds
+          value: 30
+
+  - it: applies minReadySeconds to a StatefulSet
+    set:
+      minReadySeconds: 10
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.minReadySeconds
+          value: 10
+
+  - it: applies minReadySeconds to a Deployment
+    set:
+      workload.kind: Deployment
+      minReadySeconds: 10
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.minReadySeconds
+          value: 10
+
+  - it: renders no topology spread constraints by default
+    template: statefulset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: passes topology spread constraints through
+    set:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vestibule
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.topologySpreadConstraints
+          content:
+            maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: vestibule
+
+  - it: passes scheduling and affinity settings through
+    set:
+      nodeSelector:
+        disk: nvme
+      tolerations:
+        - key: dedicated
+          operator: Exists
+          effect: NoSchedule
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector.disk
+          value: nvme
+      - contains:
+          path: spec.template.spec.tolerations
+          content:
+            key: dedicated
+            operator: Exists
+            effect: NoSchedule
+
+  - it: mounts the config as a directory, never through subPath
+    template: statefulset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /etc/vestibule
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            subPath: config.yaml
+
+  - it: points the process at the mounted config file
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["--config", /etc/vestibule/config.yaml]

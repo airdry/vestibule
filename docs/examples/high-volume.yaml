@@ -1,0 +1,67 @@
+# High-volume: heavy telemetry (large SDK fleet, session replays,
+# profiles) with a large disk budget and aggressive batching. Sized for
+# ~10 GiB/hour of envelope traffic and a 6-hour tolerable Sentry outage.
+
+server:
+  data_plane_addr: "0.0.0.0:8080"
+  admin_addr: "0.0.0.0:8081"
+  shutdown_timeout: "60s"                  # busy drains need more headroom
+
+upstream:
+  url: "http://sentry-nginx:80"
+  timeout: "10s"
+  healthcheck:
+    path: "/upstream-healthcheck"
+    interval: "5s"
+    unhealthy_threshold: 3
+    healthy_threshold: 2
+
+ingest:
+  success_status_code: 201
+  max_compressed_body_bytes: 20971520      # 20 MiB
+  max_decompressed_body_bytes: 104857600   # 100 MiB
+
+queue:
+  dir: "/var/lib/vestibule/queue"
+  # 10 GiB/h x 6 h x 1.2 safety factor; provision the volume above this.
+  max_bytes: 77309411328                   # 72 GiB
+  segment_size_bytes: 67108864             # 64 MiB: fewer, larger segments
+  max_age: "12h"                           # replay window matches the budget
+  overflow_policy: drop_oldest
+  fsync_mode: periodic
+  fsync_interval: "200ms"
+
+batch:
+  max_items: 500
+  max_bytes: 20971520                      # 20 MiB per merged request
+  flush_interval: "250ms"
+  workers: 8
+  # Smooth the replay of a large backlog so it does not become a new spike.
+  max_requests_per_sec: 50
+
+rate_limits:
+  max_buckets: 50000
+  bucket_ttl: "10m"
+  defaults:
+    event:
+      rate: 50
+      burst: 100
+    transaction:
+      rate: 25
+      burst: 50
+    other:
+      rate: 100
+      burst: 200
+    environments:
+      production:
+        event:
+          rate: 20
+          burst: 40
+        transaction:
+          rate: 10
+          burst: 20
+
+observability:
+  log_level: "info"
+  environment_label_allowlist:
+    - production

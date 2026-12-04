@@ -418,6 +418,28 @@ pub fn assert_no_change_for<F: Fn() -> bool>(window: Duration, condition: F, mes
     assert!(condition(), "{message}");
 }
 
+/// Asserts that `sample` keeps returning `expected` for `window`, checking
+/// every poll rather than only the end of the window: a value that moved and
+/// came back (or a loop that settled) must not pass.
+///
+/// Like [`assert_no_change_for`], the window is the assertion: no positive
+/// observable state can signal the end of a "nothing happened" window.
+pub fn assert_stable_for<T: PartialEq + std::fmt::Debug>(
+    window: Duration,
+    mut sample: impl FnMut() -> T,
+    expected: T,
+    message: &str,
+) {
+    let deadline = Instant::now() + window;
+    loop {
+        assert_eq!(sample(), expected, "{message}");
+        if Instant::now() > deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The service running as a real OS process (for restart-resilience tests).
 pub struct ServiceProcess {
     child: std::process::Child,

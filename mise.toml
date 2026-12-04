@@ -17,6 +17,8 @@ cargo-deny = "0.22.0"
 cmake = "3"
 # Runs the sample-apps traffic generator (sample-apps/traffic.py).
 uv = "0.13.10"
+# Lints and unit-tests the Helm chart (charts/vestibule).
+helm = "4.3.2"
 
 [tasks.fmt]
 description = "Format all Rust sources"
@@ -51,8 +53,22 @@ description = "clippy and tests in one compilation pass (quality gate)"
 # built by plain rustc, so `-D warnings` applies to this crate only.
 run = "RUSTC_WORKSPACE_WRAPPER=clippy-driver CLIPPY_ARGS=-Dwarnings cargo test --all"
 
+[tasks.chart-lint]
+description = "Lint the Helm chart (quality gate)"
+run = "helm lint charts/vestibule"
+
+[tasks.chart-test]
+description = "Unit-test the Helm chart templates with helm-unittest (quality gate)"
+# The plugin is installed from its git source so the task works on every
+# platform; the pinned release is the one the tests were written against.
+# Helm 4 verifies plugin signatures and the plugin publishes none.
+run = """
+helm plugin list | grep -q '^unittest' || helm plugin install --verify=false --version v1.3.0 https://github.com/helm-unittest/helm-unittest
+helm unittest charts/vestibule
+"""
+
 [tasks.gates]
-description = "Run every quality gate in CI order (fmt-check, machete, deny, lint-test)"
+description = "Run every quality gate in CI order (fmt-check, machete, deny, chart-lint, chart-test, lint-test)"
 # An ordered `run` array instead of `depends`: `depends` entries run in parallel
 # (up to `jobs`), which makes clippy and the test suite contend for the same
 # cargo `target/` lock and hides which gate failed first. The array runs the
@@ -61,10 +77,13 @@ description = "Run every quality gate in CI order (fmt-check, machete, deny, lin
 #
 # `lint-test` covers both the clippy and the test gate in a single compilation
 # pass; `lint` and `test` stay available for running either one on its own.
+# The chart gates are compile-free and run before the Rust build.
 run = [
   { task = "fmt-check" },
   { task = "machete" },
   { task = "deny" },
+  { task = "chart-lint" },
+  { task = "chart-test" },
   { task = "lint-test" },
 ]
 
@@ -92,3 +111,23 @@ run = "uv run traffic.py"
 description = "Stop the sample applications"
 dir = "sample-apps"
 run = "docker compose down"
+
+[tasks.sample-apps-chaos-up]
+description = "Start the sample stack with Toxiproxy network chaos (opt-in override)"
+dir = "sample-apps"
+run = "docker compose -f compose.yaml -f chaos-testing.yaml up -d --build"
+
+[tasks.sample-apps-chaos-down]
+description = "Stop the chaos sample stack"
+dir = "sample-apps"
+run = "docker compose -f compose.yaml -f chaos-testing.yaml down"
+
+[tasks.sample-apps-chaos-verify]
+description = "Verify queue accumulation under Upstream latency and self-drain after recovery"
+dir = "sample-apps"
+run = "uv run chaos-verify.py"
+
+[tasks.sample-apps-bind-mount-reload-verify]
+description = "Verify that host-side in-place config edits reload through the single-file bind mount (opt-in, needs Docker)"
+dir = "sample-apps"
+run = "uv run bind-mount-reload-verify.py"

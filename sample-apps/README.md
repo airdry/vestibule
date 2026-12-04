@@ -360,3 +360,119 @@ trivy image --scanners vuln --ignore-unfixed \
 trivy image --scanners vuln --ignore-unfixed \
   vestibule-sample-apps-fiber:latest
 ```
+
+## Hot reload: editing `vestibule.yaml` without a restart
+
+vestibule reloads its configuration at runtime (see ticket 07 in the local
+issue tracker): rate limits, `upstream.healthcheck`, `batch`, `queue.max_age`,
+`ingest.success_status_code` and `observability.log_level` apply live;
+`server.*` addresses and `queue.dir` are startup-only and are refused with a
+warning. Invalid YAML is rejected — the previous valid configuration keeps
+serving.
+
+How to trigger a reload while the stack is running:
+
+```bash
+# edit sample-apps/vestibule.yaml on the host, then either wait for the
+# file watcher (200 ms debounce) or force it:
+curl -X POST http://localhost:8081/reload   # 200 = applied, 400 = rejected
+kill -HUP $(docker inspect --format '{{.State.Pid}}' vestibule-sample-apps-vestibule-1)
+
+# observe:
+curl -s http://localhost:8081/status | jq .config   # reloads / version / last_reload_error
+curl -s http://localhost:8081/metrics | grep config_reload_success
+```
+
+A successful reload logs nothing; use `/status` `config.reloads` as the signal.
+Rejections log a `warn` and flip `config_reload_success` to `0`.
+
+**Docker bind-mount caveat (ticket 39).** The Compose file mounts the config
+as a *single file* (`./vestibule.yaml:/etc/vestibule/config.yaml:ro`). Docker
+pins the file's inode at container-create time:
+
+- **In-place edits work** (`cat > file`, `open("w")`, `dd conv=notrunc`): the
+  container shares the inode and sees the new bytes immediately, and the
+  watcher watches the config file's own inode, so the reload fires by itself
+  (verified: exactly one reload per in-place edit, no `POST /reload` needed).
+- **Rename-based edits do not** (`mv`, `rsync` without `--inplace`, `sed -i`,
+  most editors' atomic save): the host path now points to a new inode the
+  container will never see — the rename may fire one reload, but it re-reads
+  the old inode, and all further in-place edits on the new inode are
+  invisible. Worse, the unlink kills the watcher's file watch (the watched
+  inode is gone), so even later in-place edits fire nothing until
+  `docker compose up -d --force-recreate vestibule` re-pins the mount (this
+  restarts the process). Rule of thumb: pick one edit style — in-place — and
+  stick to it for the lifetime of the container.
+
+Kubernetes ConfigMap mounts (atomic `..data` symlink swaps) are fully
+supported by the parent-directory watcher.
+
+**Automated verification (ticket 45).** `mise run sample-apps-bind-mount-reload-verify`
+(`bind-mount-reload-verify.py`, a `uv run --script` script; needs the plain
+stack from `mise run sample-apps` and the Docker CLI) proves the in-place
+edit path end to end against the real single-file mount — the in-process
+hardlink test cannot, because on a plain filesystem the parent-directory
+watch sees the edit as well:
+
+1. the vestibule container is recreated so the mount is pinned to the current
+   host inode (a rename-based sync such as plain `rsync` leaves the container
+   pinned to the old inode);
+2. control: a sibling file created in the host config directory fires **no**
+   reload — host-side parent-directory events do not cross the mount boundary;
+3. an in-place append to `vestibule.yaml` on the host fires exactly one reload
+   by itself (no `POST /reload`, no `SIGHUP`, no container restart), the
+   counter then stays stable (no reload loop), and restoring the original
+   content in place fires exactly one more reload.
+
+The script restores `vestibule.yaml` byte for byte. Exit code 0 = the
+behavior holds; non-zero with a `FAIL:` message otherwise.
+
+**Kubernetes ConfigMap verification (ticket 41).** The ConfigMap mount is a
+directory whose `..data` symlink kubelet swaps atomically on every update,
+so the parent-directory watch carries the event and no inode re-pinning is
+needed. `configmap-reload-verify.py` (plain `python3`, no dependencies)
+proves it against a real cluster: run it on a host with a local Kubernetes
+(for example `kind`) and a `vestibule` release installed with
+`config.rolloutOnChange: false` and a stub Upstream that answers `201`. It
+lifts a limit through the ConfigMap and sees it applied without a restart,
+pushes invalid YAML (rejected, `vestibule_config_reload_success` flips to
+`0`, the previous configuration keeps serving) and recovers, proves the
+Token Bucket survives a reload that leaves its rule alone, and reports the
+ConfigMap-change-to-reload latency (60–80 s observed on kind, bounded by
+the kubelet sync period). Requests are sent from inside the cluster:
+`kubectl port-forward` adds ~200 ms per request, which refills a token per
+request at the default limits and hides the rate limit.
+
+## Chaos: Upstream network latency via Toxiproxy (opt-in)
+
+`chaos-testing.yaml` is a Compose override that inserts Shopify Toxiproxy
+between vestibule and its Upstream (`vestibule -> toxiproxy:9090 -> nginx`).
+The plain sample stack is untouched; chaos is strictly opt-in:
+
+```bash
+mise run sample-apps-chaos-up      # stack + toxiproxy (proxy pre-configured)
+mise run sample-apps-traffic       # or any traffic you like
+mise run sample-apps-chaos-verify  # automated latency scenario (see below)
+mise run sample-apps-chaos-down    # back to nothing
+```
+
+Toxics are applied through the REST API published on `127.0.0.1:8474`
+(proxy name: `nginx`):
+
+```bash
+# 12s downstream latency (longer than the 10s upstream timeout and the 2s
+# healthcheck timeout -> passive failure):
+curl -X POST http://localhost:8474/proxies/nginx/toxics \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"chaos-latency","type":"latency","stream":"downstream","toxicity":1.0,"attributes":{"latency":12000}}'
+curl -X DELETE http://localhost:8474/proxies/nginx/toxics/chaos-latency
+```
+
+`mise run sample-apps-chaos-verify` (`chaos-verify.py`, a `uv run --script` script) asserts the core
+resilience contract end to end:
+
+1. under a 12s latency toxic, SDK-facing ingestion stays fast (< 2s) while
+   the disk Ingestion Queue accumulates (`vestibule_queue_items` grows) and
+   `Upstream Health` flips to Unhealthy;
+2. after removing the toxic, the queue drains back to zero **by itself** —
+   no restart, no manual action — and `Upstream Health` recovers.

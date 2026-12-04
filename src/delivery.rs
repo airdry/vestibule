@@ -329,18 +329,36 @@ impl Dispatcher {
     }
 
     /// Seals every open group.
+    ///
+    /// Backpressure: sealing stops as soon as the worker job channel is
+    /// full. The remaining groups stay open and are re-sealed on a later
+    /// flush tick, so a saturated channel can never make the dispatcher
+    /// drop a claimed record (which would orphan its ledger entry and stall
+    /// the queue checkpoint forever).
     fn seal_all(&mut self) {
         let keys: Vec<GroupKey> = self.groups.keys().cloned().collect();
         for key in keys {
+            if self.jobs_tx.capacity() == 0 {
+                return;
+            }
             self.seal(&key);
         }
     }
 
     fn seal(&mut self, key: &GroupKey) {
-        if let Some(claims) = self.groups.remove(key) {
-            for job in build_merged_jobs(key.route.clone(), claims) {
-                self.send(job);
+        let Some(mut claims) = self.groups.remove(key) else {
+            return;
+        };
+        while !claims.is_empty() {
+            if self.jobs_tx.capacity() == 0 {
+                // The channel filled up mid-group: keep the remaining
+                // claims in the group for a later tick instead of dropping
+                // their jobs.
+                self.groups.insert(key.clone(), claims);
+                return;
             }
+            let job = build_next_job(&key.route, &mut claims);
+            self.send(job);
         }
     }
 
@@ -401,45 +419,51 @@ fn build_singleton_job(claim: Claim) -> Job {
 /// Builds jobs for one sealed group: a merged, gzip-compressed job for
 /// compatible envelope claims, plus verbatim singleton jobs for any claim
 /// without a parseable envelope.
-fn build_merged_jobs(route: String, claims: Vec<Claim>) -> Vec<Job> {
+/// Builds one job from the front of `claims`, draining exactly the claims
+/// that compose it: a run of envelope claims becomes one merged,
+/// gzip-compressed job; a non-envelope claim becomes a verbatim singleton
+/// job (defensive fallback: it cannot join a merge group, so it is
+/// delivered verbatim rather than dropped).
+///
+/// Building one job at a time lets the caller stop between jobs when the
+/// worker job channel is full and keep the not-yet-built claims in their
+/// merge group.
+fn build_next_job(route: &str, claims: &mut Vec<Claim>) -> Job {
+    debug_assert!(!claims.is_empty(), "build_next_job called with no claims");
     // A single-record batch is forwarded verbatim: nothing to merge.
-    if let [_] = claims[..] {
-        let mut claims = claims;
-        let claim = claims.swap_remove(0);
-        return vec![build_singleton_job(claim)];
+    if claims.len() == 1 || claims[0].record.envelope.is_none() {
+        let claim = claims.remove(0);
+        return build_singleton_job(claim);
     }
-    let mut envelopes: Vec<Envelope> = Vec::with_capacity(claims.len());
-    let mut ids = Vec::with_capacity(claims.len());
+    let mut envelopes: Vec<Envelope> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
     let mut metadata: Option<ForwardedMetadata> = None;
-    let mut fallbacks = Vec::new();
-    for claim in claims {
-        match claim.record.envelope {
-            Some(envelope) => {
-                if metadata.is_none() {
-                    metadata = Some(claim.record.metadata.clone());
-                }
-                ids.push(claim.seq);
+    let mut index = 0;
+    while index < claims.len() {
+        if claims[index].record.envelope.is_some() {
+            let claim = claims.remove(index);
+            if metadata.is_none() {
+                metadata = Some(claim.record.metadata.clone());
+            }
+            ids.push(claim.seq);
+            if let Some(envelope) = claim.record.envelope {
                 envelopes.push(envelope);
             }
-            // Defensive fallback: a non-envelope record cannot join a merge
-            // group, so it is delivered verbatim rather than dropped.
-            None => fallbacks.push(build_singleton_job(claim)),
+        } else {
+            // A fallback claim stays in the list for a later singleton job.
+            index += 1;
         }
     }
-    let mut jobs = fallbacks;
-    if !envelopes.is_empty() {
-        let metadata = metadata.unwrap_or_default();
-        let body = gzip(Envelope::merge(&envelopes).to_bytes());
-        jobs.push(Job {
-            ids,
-            request: OutboundRequest {
-                url: target_url(&route, &metadata),
-                headers: merged_headers(&metadata),
-                body,
-            },
-        });
+    let metadata = metadata.unwrap_or_default();
+    let body = gzip(Envelope::merge(&envelopes).to_bytes());
+    Job {
+        ids,
+        request: OutboundRequest {
+            url: target_url(route, &metadata),
+            headers: merged_headers(&metadata),
+            body,
+        },
     }
-    jobs
 }
 
 /// Headers for a merged request: credentials and framing headers, no

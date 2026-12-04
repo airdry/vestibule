@@ -1,0 +1,27 @@
+# The smallest valid vestibule configuration: everything not listed here
+# uses the documented default (see docs/configuration.md).
+#
+# Point a Sentry DSN at the Data Plane (port 8080) and it will rate-limit
+# and buffer ingestion traffic; everything else is passed through to the
+# Upstream untouched.
+
+server:
+  data_plane_addr: "0.0.0.0:8080"
+  admin_addr: "0.0.0.0:8081"
+
+upstream:
+  # Your self-hosted Sentry reverse proxy (typically its nginx).
+  url: "http://sentry-nginx:80"
+
+queue:
+  # Put this on a persistent volume in real deployments.
+  dir: "/var/lib/vestibule/queue"
+
+rate_limits:
+  defaults:
+    event:
+      rate: 5      # tokens per second
+      burst: 10    # bucket capacity
+    transaction:
+      rate: 2
+      burst: 5

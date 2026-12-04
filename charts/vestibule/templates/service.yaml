@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vestibule.fullname" . }}
+  labels:
+    {{- include "vestibule.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.clusterIP }}
+  clusterIP: {{ . }}
+  {{- end }}
+  selector:
+    {{- include "vestibule.selectorLabels" . | nindent 4 }}
+  ports:
+    # Data Plane: the SDK ingestion endpoint (DSN host).
+    - name: data
+      port: {{ .Values.service.data.port }}
+      targetPort: data
+      protocol: TCP
+    # Admin Plane: /healthz, /readyz, /metrics, /status, POST /reload.
+    # Keep it off the public internet (ClusterIP by default).
+    - name: admin
+      port: {{ .Values.service.admin.port }}
+      targetPort: admin
+      protocol: TCP

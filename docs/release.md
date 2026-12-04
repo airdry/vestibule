@@ -9,9 +9,9 @@ the pinned tool versions in `mise.toml` are the single source of truth.
 
 | Workflow | File | Trigger | What it does |
 | --- | --- | --- | --- |
-| Quality gates | `quality-gates.yml` | Called by the two workflows below | Rust 1.100.0, `cargo-deny` 0.22.0 and `cargo-machete` 0.10.1 from `mise.toml`; runs `fmt-check`, `machete`, `deny`, `lint-test` |
-| CI | `ci.yml` | `pull_request` to `main`, `push` to `main`, manual | Runs the gates, then builds the production `Dockerfile` **without publishing** and uploads the image as a workflow artifact |
-| Release | `release.yml` | `push` to `main`, `v*` tags, manual | Reads the version from `Cargo.toml`, runs the gates, waits for approval of the `release` environment and pushes the image to GHCR (skipping versions that are already published) and creates a GitHub Release |
+| Quality gates | `quality-gates.yml` | Called by the two workflows below | Rust 1.100.0, `cargo-deny` 0.22.0, `cargo-machete` 0.10.1 and Helm 4.3.2 from `mise.toml`; runs `fmt-check`, `machete`, `deny`, `chart-lint`, `chart-test`, `lint-test` |
+| CI | `ci.yml` | `pull_request` to `main`, `push` to `main`, manual | Runs the gates, checks that a change under `charts/` bumps the chart version, then builds the production `Dockerfile` **without publishing** and uploads the image as a workflow artifact |
+| Release | `release.yml` | `push` to `main`, `v*` tags, manual | Reads the version from `Cargo.toml`, runs the gates, waits for approval of the `release` environment and pushes the image to GHCR (skipping versions that are already published), creates a GitHub Release and publishes the Helm chart (see below) |
 
 All runners are GitHub-hosted `ubuntu-26.04` (`x64`). Currency of every
 third-party action is a major-version pin, for example `actions/checkout@v7`.
@@ -53,6 +53,48 @@ the image still builds.
 
 Nothing reaches `ghcr.io` from a pull request.
 
+## Vulnerability scan gate
+
+Every image the pipeline builds — the unpublished CI build and the one about
+to be pushed to GHCR — is scanned with [Trivy](https://trivy.dev)
+(`aquasecurity/trivy-action@v0.36.0`) before the workflow finishes.
+
+- **What is scanned:** the local docker tarball the workflow just built
+  (`vestibule-image.tar`), via `trivy image --input` — no registry pull. The
+  report, gate and report artifact live in the shared composite action
+  ([.github/actions/trivy-scan](../.github/actions/trivy-scan/)) used by CI
+  and Release alike. On the release path the published image *is* the
+  scanned one: the tarball is built once with the exact publish tags and
+  OCI labels, and the push step only loads that tarball and pushes its
+  tags — there is no second build that could produce different layers.
+- **Digest guarantee:** before publishing, the push step pushes the loaded
+  image to a disposable local registry and records the manifest digest the
+  tarball yields, then pushes the same tags to GHCR and requires the
+  manifest digests to match. A mismatch fails the job, so the registry
+  cannot serve an image that differs from the scanned one.
+- **Failing policy:** the gate fails the job on `CRITICAL` or `HIGH`
+  vulnerabilities (`vuln-type: os,library`) that have a fixed version
+  available (`ignore-unfixed`). It is a hard gate (`exit-code: 1`), not
+  advisory: a red scan blocks the merge-time image artifact from being
+  called green and blocks the push to GHCR and the digest check that
+  follows it.
+- **Report artifact:** the full JSON report is uploaded as
+  `trivy-report-sha-<sha>` (seven-day retention, uploaded even when the gate
+  fails) alongside the human-readable table in the job log.
+- **Database cache:** the Trivy vulnerability DB is cached by the action
+  (daily cache key), so repeated runs skip the download.
+
+### Triaging a finding
+
+1. **Fix** — bump the dependency or base image so the fixed version lands in
+   the image; this is the default answer.
+2. **Pin** — constrain the version in `Cargo.toml`/`Dockerfile` until the fix
+   is available.
+3. **Waive** — only as a last resort: add a commented entry to a checked-in
+   `.trivyignore` at the repo root (CVE id plus the reason and a review date).
+   There is no blanket severity downgrade or ignore-unfixed-everything
+   switch in the workflows.
+
 ## Releasing
 
 The published artifact is the container image `ghcr.io/airdry/vestibule`, tagged
@@ -68,10 +110,12 @@ git tag is required to publish.
 3. `Publish image to GHCR` waits for the `release` environment approval. Merging
    is not enough: a reviewer must approve the deployment before anything is
    pushed.
-4. After approval the image is pushed to `ghcr.io/airdry/vestibule` with the
-   version tags described below, the same image is attached as a `docker
-   load`-able tarball to a generated GitHub Release, and the run summary lists
-   the published tags.
+4. After approval the scanned tarball is loaded and its tags pushed to
+   `ghcr.io/airdry/vestibule` (with the digest check above verifying that
+   the registry serves exactly the scanned image), the same image is
+   attached as a `docker load`-able tarball to a generated GitHub Release,
+   and the run summary lists the published tags with their verified
+   digests.
 
 **A version is published once.** Every merge to `main` runs the workflow, so the
 `X.Y.Z` tag is checked against the registry first: when it already exists the
@@ -99,13 +143,13 @@ For `version = "1.0.0"` the published tags are:
 | `1` | tip of the major line |
 | `sha-<short>` | the exact commit |
 
-A pre-1.0 release is deliberately narrower. For `version = "0.10.0"` only these
+A pre-1.0 release is deliberately narrower. For `version = "0.11.0"` only these
 are published:
 
 | Tag | Meaning |
 | --- | --- |
-| `0.10.0` | immutable release |
-| `0.10` | tip of the minor line |
+| `0.11.0` | immutable release |
+| `0.11` | tip of the minor line |
 | `sha-<short>` | the exact commit |
 
 A 0.x line makes no stability promise, so it gets no major tag either: `0` would
@@ -114,6 +158,30 @@ suggest a moving major line that does not exist yet. Major tags start at `1`.
 The image carries the standard OCI labels (`source`, `revision`, `version`,
 `created`, `licenses`), so `org.opencontainers.image.revision` identifies the
 commit no matter which tag was pulled.
+
+### Helm chart
+
+The `Publish Helm chart` job runs after the image: when the published
+version is not yet the chart's `appVersion`, it sets `appVersion` to the
+image version, bumps the chart's minor `version` (the default image
+changed), commits both to `main` and publishes the chart. A chart-only
+change bumps `version` by hand in its pull request — CI rejects a change
+under `charts/` without one — and is published by the next push to
+`main`. Chart versions are immutable like image tags: an already-published
+version is never overwritten.
+
+The chart is published in two forms:
+
+- as an OCI artifact on GHCR, `oci://ghcr.io/airdry/charts/vestibule`
+  (public, no login required to pull):
+
+  ```bash
+  helm show values oci://ghcr.io/airdry/charts/vestibule --version 0.1.0
+  helm upgrade --install vestibule oci://ghcr.io/airdry/charts/vestibule --version 0.1.0
+  ```
+
+- as a `.tgz` attached to the GitHub Release of the image version it
+  deploys.
 
 ### Pulling the image
 
