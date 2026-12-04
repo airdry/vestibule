@@ -427,6 +427,22 @@ watch sees the edit as well:
 The script restores `vestibule.yaml` byte for byte. Exit code 0 = the
 behavior holds; non-zero with a `FAIL:` message otherwise.
 
+**Kubernetes ConfigMap verification (ticket 41).** The ConfigMap mount is a
+directory whose `..data` symlink kubelet swaps atomically on every update,
+so the parent-directory watch carries the event and no inode re-pinning is
+needed. `configmap-reload-verify.py` (plain `python3`, no dependencies)
+proves it against a real cluster: run it on a host with a local Kubernetes
+(for example `kind`) and a `vestibule` release installed with
+`config.rolloutOnChange: false` and a stub Upstream that answers `201`. It
+lifts a limit through the ConfigMap and sees it applied without a restart,
+pushes invalid YAML (rejected, `vestibule_config_reload_success` flips to
+`0`, the previous configuration keeps serving) and recovers, proves the
+Token Bucket survives a reload that leaves its rule alone, and reports the
+ConfigMap-change-to-reload latency (60–80 s observed on kind, bounded by
+the kubelet sync period). Requests are sent from inside the cluster:
+`kubectl port-forward` adds ~200 ms per request, which refills a token per
+request at the default limits and hides the rate limit.
+
 ## Chaos: Upstream network latency via Toxiproxy (opt-in)
 
 `chaos-testing.yaml` is a Compose override that inserts Shopify Toxiproxy

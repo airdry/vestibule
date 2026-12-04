@@ -71,10 +71,11 @@ failure domains.
 
 ### Configuration changes
 
-The ConfigMap is mounted as a directory, never through `subPath`: on
+The ConfigMap is mounted as a directory, **never through `subPath`**: on
 every update kubelet atomically swaps the `..data` symlink inside the
-mount, which is the event vestibule's file watcher needs to hot-reload
-the configuration.
+mount, which is the event vestibule's file watcher needs to hot-reload the
+configuration. A `subPath` mount pins one file inode and is never updated
+by kubelet, so the pod would keep serving the configuration it started with.
 
 - `helm upgrade` with new `config.data` rolls the workload: the pod
   template carries a `checksum/config` annotation (the SHA-256 of the
@@ -86,6 +87,20 @@ the configuration.
   startup-only keys need a manual restart.
 - Editing the ConfigMap directly (`kubectl edit configmap`) is always
   hot-reloaded without a restart, within the same kubelet delay.
+
+**Expected delay.** The kubelet propagates a ConfigMap change to the
+mounted volume only on its sync period, so a reload lands **up to about a
+minute and a half after the change** (measured on kind: 60–80 s from
+`kubectl patch` to `config.reloads` incrementing; the watcher's own
+debounce is 200 ms). Wait that long before concluding the watcher is
+broken: `GET /status` → `config.reloads` is the signal, and the pod's
+`startTime` must not change. The automated check is
+`sample-apps/configmap-reload-verify.py`.
+
+**After a direct edit, `helm upgrade` needs `--force-conflicts`.** `kubectl
+patch`/`edit` makes the `kubectl-patch` field manager own
+`data.config.yaml`, and Helm's server-side apply refuses to take it over
+otherwise.
 
 ### Metrics
 

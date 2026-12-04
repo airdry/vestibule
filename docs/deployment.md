@@ -132,9 +132,14 @@ not chart-magic:
   down, so traffic keeps flowing into the buffer
   ([ADR-0003](adr/0003-readiness-independent-of-upstream-health.md)).
   `/healthz` additionally fails when the queue directory is inaccessible.
-- **ConfigMap hot reload**: the file watcher detects ConfigMap updates
-  (symlink swaps) and reloads without a restart; see
-  [Operations → Reloading](operations.md#reloading-the-configuration).
+- **ConfigMap hot reload**: the ConfigMap is mounted as a directory,
+  never through `subPath` (kubelet never updates a `subPath` mount); the
+  file watcher detects the `..data` symlink swap kubelet performs on
+  every update and reloads without a restart. The reload lands within the
+  kubelet sync period — up to about a minute and a half after the change
+  (60–80 s measured on kind) — so do not mistake that delay for a broken
+  watcher. See [Operations → Reloading](operations.md#reloading-the-configuration)
+  and the chart README for the measured numbers.
 - **Grace period**: the pod's termination grace period must exceed
   `shutdown_timeout` plus the final fsync, or `SIGKILL` can cut the final
   sync short (see [Graceful shutdown](operations.md#graceful-shutdown)).
