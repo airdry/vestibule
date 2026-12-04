@@ -4,6 +4,7 @@
 [![License](https://img.shields.io/github/license/airdry/vestibule?labelColor=gray)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/airdry/vestibule?sort=semver&labelColor=gray)](https://github.com/airdry/vestibule/releases)
 [![Docker Image](https://img.shields.io/badge/image-ghcr.io-blue?labelColor=gray)](https://ghcr.io/airdry/vestibule)
+[![Helm Chart](https://img.shields.io/badge/helm-ghcr.io-blue?labelColor=gray)](https://github.com/airdry/vestibule/pkgs/container/charts%2Fvestibule)
 
 An HTTP rate-limiting and buffering proxy that sits in front of a
 self-hosted [Sentry](https://sentry.io) installation and protects its
