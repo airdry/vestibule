@@ -372,7 +372,7 @@ jobs:
             echo "### Published Helm chart"
             echo ""
             echo '```'
-            echo "helm upgrade --install vestibule \"
+            echo 'helm upgrade --install vestibule \'
             echo "  oci://ghcr.io/${{ github.repository_owner }}/charts/vestibule --version ${{ steps.chart.outputs.version }}"
             echo '```'
             echo ""
