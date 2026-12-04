@@ -5,7 +5,7 @@ type: application
 # Chart version: bumped on every chart change, independently of the application
 # version. A release that only changes the chart bumps this and leaves
 # `appVersion` alone; a release that publishes a new image bumps both.
-version: 0.1.0
+version: 0.2.0
 # The application version the chart deploys by default. The release workflow
 # keeps it equal to the published image tag (Cargo.toml version).
 appVersion: "0.10.0"

@@ -54,8 +54,14 @@ imagePullSecrets: []
 # never silently deprioritize the ingestion buffer.
 priorityClassName: ""
 
+# -- Client-facing Service fronting ingress and SDK traffic. A StatefulSet
+# additionally gets a separate headless Service (`<fullname>-headless`) for
+# its per-pod DNS identity; this one keeps a routable ClusterIP.
 service:
+  # -- `ClusterIP`, `NodePort` or `LoadBalancer`.
   type: ClusterIP
+  # -- Fixed ClusterIP, or `None` to make this Service headless too.
+  clusterIP: ""
   annotations: {}
   data:
     # -- Data Plane port: the SDK ingestion endpoint (DSN host). Also the

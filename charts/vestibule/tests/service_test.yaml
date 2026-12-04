@@ -1,6 +1,7 @@
 suite: service, priority class and service account
 templates:
   - service.yaml
+  - headless.yaml
   - servicemonitor.yaml
   - statefulset.yaml
 set:
@@ -30,6 +31,21 @@ tests:
             targetPort: admin
             protocol: TCP
 
+  - it: the client Service keeps a routable ClusterIP by default
+    template: service.yaml
+    asserts:
+      - notExists:
+          path: spec.clusterIP
+
+  - it: the client Service accepts an explicit clusterIP
+    set:
+      service.clusterIP: 10.0.0.1
+    template: service.yaml
+    asserts:
+      - equal:
+          path: spec.clusterIP
+          value: 10.0.0.1
+
   - it: the Service selects the workload pods
     template: service.yaml
     asserts:
@@ -39,6 +55,40 @@ tests:
       - equal:
           path: spec.selector["app.kubernetes.io/instance"]
           value: RELEASE-NAME
+
+  - it: renders a headless Service for the StatefulSet network identity
+    template: headless.yaml
+    asserts:
+      - containsDocument:
+          kind: Service
+          apiVersion: v1
+          name: RELEASE-NAME-vestibule-headless
+      - equal:
+          path: spec.clusterIP
+          value: None
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: vestibule
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: RELEASE-NAME
+      - notExists:
+          path: spec.ports
+
+  - it: the StatefulSet takes its network identity from the headless Service
+    template: statefulset.yaml
+    asserts:
+      - equal:
+          path: spec.serviceName
+          value: RELEASE-NAME-vestibule-headless
+
+  - it: renders no headless Service for a Deployment
+    set:
+      workload.kind: Deployment
+    template: headless.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: the pod runs under the pre-existing priority class
     template: statefulset.yaml

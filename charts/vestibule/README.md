@@ -32,7 +32,8 @@ helm upgrade --install vestibule ./charts/vestibule --set priorityClassName=...
 | `ConfigMap` | the complete runtime configuration (`config.data`) as `config.yaml` |
 | `StatefulSet` (default) or `Deployment` | the proxy, chosen by `workload.kind` |
 | `PersistentVolumeClaim` | the Ingestion Queue disk: one per StatefulSet pod (`volumeClaimTemplates`), or one shared PVC for a Deployment |
-| `Service` | Data Plane (`data`, 8080) and Admin Plane (`admin`, 8081) ports |
+| `Service` | Data Plane (`data`, 8080) and Admin Plane (`admin`, 8081) ports; the routable entry point for ingress and SDK traffic |
+| `Service` (headless, StatefulSet only) | `<fullname>-headless`, the StatefulSet's `serviceName` for per-pod DNS; carries no traffic |
 | `ServiceMonitor` (optional) | Prometheus Operator scrape rule for `/metrics` |
 
 The pod runs the distroless image as `nonroot` with a read-only root

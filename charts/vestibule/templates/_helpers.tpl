@@ -31,6 +31,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+The headless Service that gives a StatefulSet its per-pod DNS identity
+(`<pod>.<service>.<namespace>.svc.cluster.local`). Separate from the
+client-facing Service, which keeps a routable ClusterIP for ingress and
+SDK traffic.
+*/}}
+{{- define "vestibule.headlessServiceName" -}}
+{{- printf "%s-headless" (include "vestibule.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
 Common labels on every chart-managed resource.
 */}}
 {{- define "vestibule.labels" -}}
